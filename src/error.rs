@@ -80,6 +80,9 @@ pub enum VaultError {
     /// `vault install` refused the program: not a signed release for this machine, or older than
     /// the installed one (why).
     ReleaseRefused(String),
+    /// A request Volgenic's server relayed passed one of the vault's limits on relayed requests
+    /// (`relay`): which, and when it eases. Nothing was done.
+    RelayedLimit(String),
 }
 
 impl VaultError {
@@ -136,6 +139,7 @@ impl VaultError {
             NoSuchLogin(_) => "no_such_login",
             SiteMismatch(_) => "site_mismatch",
             ReleaseRefused(_) => "release_refused",
+            RelayedLimit(_) => "relayed_limit",
         }
     }
 }
@@ -226,6 +230,10 @@ impl fmt::Display for VaultError {
             NoSuchLogin(name) => write!(f, "no saved login {name:?}"),
             SiteMismatch(why) => write!(f, "not the login's site, so nothing was filled: {why}"),
             ReleaseRefused(why) => write!(f, "vault program refused: {why}"),
+            RelayedLimit(why) => write!(
+                f,
+                "refused, nothing was done: {why}. The person at the vault's {MACHINE} can still do it with the `vault` command"
+            ),
         }
     }
 }

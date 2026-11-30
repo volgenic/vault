@@ -123,6 +123,21 @@ A list of `{code, severity, sentence, how}`, errors first:
     "public_key": "age1qmgamyp4yjfrk0f0nc0hh3pw03zf76y7kr2j20m52wc80f6lc57s55uukl",   // an age X25519 recipient
     "fingerprint": "732e-1fdf-6b84"    // first 12 hex digits of its SHA-256, the recovery key's form
   },
+  "relayed": {                         // what Volgenic's server relayed (#9837); null unless the daemon answered with it
+    "ops": [                           // each capped op over the last hour: requests, its cap, and for lease and totp different secrets
+      { "op": "lease", "last_hour": 4, "cap": 120, "secrets_last_hour": 6, "secrets_cap": 100, "last_at": "2026-11-30T21:10:04Z",
+        "new_secrets_today": 2, "new_secrets_cap": 40 },   // lease only: secrets not leased through the relay in the last 30 days, over the last day
+      { "op": "totp", "last_hour": 0, "cap": 120, "secrets_last_hour": 0, "secrets_cap": 30 },
+      { "op": "delete", "last_hour": 1, "cap": 60, "last_at": "2026-11-30T20:58:41Z" },
+      { "op": "rename", "last_hour": 0, "cap": 60 },
+      { "op": "add_sealed", "last_hour": 0, "cap": 2000 }
+    ],
+    "refusals": [                      // the last 7 days', newest first, at most 20; never a secret's name
+      { "at": "2026-11-30T20:12:00Z", "op": "totp", "why": "Volgenic's server may reach at most 30 different secrets an hour with totp on this vault, ..." }
+    ],
+    "held_backups": 1,                 // backups kept 30 days after a relayed delete or replace
+    "held_until": "2026-12-30T20:58:41Z"
+  },
   "problems": [
     { "code": "recovery_kit_pending", "severity": "warning",
       "sentence": "The Recovery Kit (/home/node/Volgenic Vault Recovery Kit.txt) isn't confirmed yet: keep a copy off this machine, then confirm it, which deletes the file.",

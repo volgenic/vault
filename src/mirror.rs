@@ -1,7 +1,7 @@
 //! `vault mirror`: run by the owner's LaunchAgent `com.volgenic.vault.mirror` whenever the local
 //! backup folder changes, and hourly. It copies each backup to the mirror folder (iCloud Drive
 //! by default), checks every copy byte for byte by SHA-256, keeps the last 50 of the current
-//! vault there, and reports to the daemon (R32).
+//! vault there (and any the daemon holds for a relayed delete), and reports to the daemon (R32).
 //!
 //! It holds no key and decrypts nothing. It is the only program that opens the mirror folder, so
 //! macOS's one file-access dialog for iCloud Drive names the vault, comes once, and is
@@ -41,7 +41,7 @@ fn copy_and_check(source: &Path, target: &Path) -> Result<bool, VaultError> {
     Ok(true)
 }
 
-fn mirror_once(local: &Path, mirror: &Path, vault_id: &str) -> Result<Outcome, VaultError> {
+fn mirror_once(local: &Path, mirror: &Path, vault_id: &str, keep: &[u64]) -> Result<Outcome, VaultError> {
     backup::ensure_backup_dir(mirror)?;
     let mut outcome = Outcome { copied: 0, already_there: 0, newest: None };
     for source in backup::list_all(local) {
@@ -53,7 +53,7 @@ fn mirror_once(local: &Path, mirror: &Path, vault_id: &str) -> Result<Outcome, V
             outcome.already_there += 1;
         }
     }
-    backup::prune(mirror, vault_id);
+    backup::prune(mirror, vault_id, keep);
     outcome.newest = backup::latest(mirror, vault_id);
     Ok(outcome)
 }
@@ -65,7 +65,7 @@ pub fn run() -> Result<(), VaultError> {
     let paths = Paths::current();
     let plan = client::mirror_plan(&paths)?;
     let started = crate::now_rfc3339();
-    let result = mirror_once(Path::new(&plan.local_dir), Path::new(&plan.mirror_dir), &plan.vault_id);
+    let result = mirror_once(Path::new(&plan.local_dir), Path::new(&plan.mirror_dir), &plan.vault_id, &plan.keep_generations);
     let report = match &result {
         Ok(outcome) => json!({
             "ok": true,

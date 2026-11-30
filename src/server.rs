@@ -37,6 +37,7 @@ use crate::protocol::{
     SignedTx, StatusReply, TotpReply, VerifyBackupReply, WalletReply,
 };
 use crate::proxy::{self, ProxyRequest};
+use crate::relay::{self, RelayBook};
 use crate::rules;
 use crate::store::{self, OwnerPaths, Paths};
 use crate::stream::{self, Streamer};
@@ -73,6 +74,9 @@ struct Server {
     /// One lock per login the vault renews, by secret id: one renewal of a login at a time, so
     /// two calls that find it due never spend the same refresh token twice (`renew_login`).
     renewing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// What Volgenic's server relayed in the last hour and recent refusals (`relay`, #9837),
+    /// saved to `relayed.json` after each relayed request, so a restart doesn't reset the caps.
+    relay: Mutex<RelayBook>,
     /// The last renewal attempt of each login, by secret id: when, and whether it worked
     /// (`renew_login`'s back-off).
     last_renewal: Mutex<HashMap<String, (std::time::Instant, bool)>>,
@@ -121,6 +125,29 @@ pub fn run() -> Result<(), VaultError> {
     let client = proxy::client()?;
     let streamer = Streamer::new()?;
     let health = fs::read(&paths.health_state).map(|bytes| HealthBook::from_json(&bytes)).unwrap_or_default();
+    let mut relay = fs::read(&paths.relayed_state).map(|bytes| RelayBook::from_json(&bytes)).unwrap_or_default();
+    if !relay.seeded {
+        // The relayed caps' lease history starts from the leases the audit log holds (#9837), once.
+        let mut leases = Vec::new();
+        let scanned = audit::scan(&paths.audit_log, &mut |line| {
+            if let (true, true, Some(id)) = (line.event.event == "lease", line.event.outcome == "ok", line.event.secret_id.clone()) {
+                let parsed = time::OffsetDateTime::parse(&line.t, &time::format_description::well_known::Rfc3339);
+                if let Ok(at) = parsed.map(|t| t.unix_timestamp()) {
+                    leases.push((id, u64::try_from(at).unwrap_or(0)));
+                }
+            }
+        });
+        match scanned {
+            Ok(()) => {
+                log(&format!("relayed caps: lease history started from {} audit lines", leases.len()));
+                relay.seed(leases, crate::now_unix());
+                if let Err(error) = store::write_atomic(&paths.relayed_state, &relay.to_json()) {
+                    log(&format!("couldn't save the relayed counts: {}", error.code()));
+                }
+            }
+            Err(error) => log(&format!("relayed caps: couldn't read the audit log for the lease history: {}", error.code())),
+        }
+    }
     match fs::symlink_metadata(&paths.socket) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&paths.socket)?,
         Ok(_) => {
@@ -164,6 +191,7 @@ pub fn run() -> Result<(), VaultError> {
         health: Mutex::new(health),
         audit_check: Mutex::new(audit_check),
         renewing: Mutex::new(HashMap::new()),
+        relay: Mutex::new(relay),
         last_renewal: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
     });
@@ -305,6 +333,7 @@ fn with_peer(mut event: AuditEvent, caller: &Caller) -> AuditEvent {
     event.peer_pid = caller.peer.pid;
     event.peer_program = caller.peer.program.clone();
     event.request_id = caller.envelope.request_id_text();
+    event.relayed = caller.envelope.relayed;
     event
 }
 
@@ -389,13 +418,72 @@ impl Server {
             Err(error) => {
                 let mut event = AuditEvent::new(op, &format!("denied: {}", error.code()));
                 event.name = name.map(str::to_string);
-                if let VaultError::BackupFailed(why) | VaultError::InvalidRule(why) | VaultError::InvalidSecret(why) = &error {
+                if let VaultError::BackupFailed(why)
+                | VaultError::InvalidRule(why)
+                | VaultError::InvalidSecret(why)
+                | VaultError::RelayedLimit(why) = &error
+                {
                     event.detail = Some(why.clone());
                 }
                 self.audit(with_peer(event, peer));
                 error_reply(stream, peer, &error)
             }
         }
+    }
+
+    /// A request Volgenic's server relayed (`Envelope::relayed`) is counted against its operation's
+    /// caps (`relay`, #9837) before it is carried out; past one it is refused, and the refusal is
+    /// kept for `vault status` (the caller's `finish` audits it). `secrets` are what it reaches,
+    /// for the caps by secret. The person's own requests pass untouched.
+    fn admit_relayed(
+        &self,
+        caller: &Caller,
+        op: relay::Op,
+        secrets: impl FnOnce() -> Vec<String>,
+    ) -> Result<(), VaultError> {
+        if !caller.envelope.relayed {
+            return Ok(());
+        }
+        let secrets = secrets();
+        let now = crate::now_unix();
+        let mut book = self.relay.lock().unwrap_or_else(|e| e.into_inner());
+        let verdict = book.check(op, &secrets, now);
+        match &verdict {
+            Ok(()) => book.note_use(op, &secrets, now),
+            Err(why) => book.note_refusal(op, why, now),
+        }
+        self.save_relay(&book);
+        verdict.map_err(VaultError::RelayedLimit)
+    }
+
+    /// Keeps a relayed change's refusal by the vault's own limits on relayed changes (the fill
+    /// limit, held backups) for `vault status`, as `admit_relayed` keeps a cap's.
+    fn note_relayed_refusal<T>(&self, caller: &Caller, op: relay::Op, result: &Result<T, VaultError>) {
+        if let (true, Err(VaultError::RelayedLimit(why))) = (caller.envelope.relayed, result) {
+            let mut book = self.relay.lock().unwrap_or_else(|e| e.into_inner());
+            book.note_refusal(op, why, crate::now_unix());
+            self.save_relay(&book);
+        }
+    }
+
+    fn save_relay(&self, book: &RelayBook) {
+        if let Err(error) = store::write_atomic(&self.paths.relayed_state, &book.to_json()) {
+            log(&format!("couldn't save the relayed counts: {}", error.code()));
+        }
+    }
+
+    /// What a request reaches, for the caps by secret: each secret's id, or the name or id asked
+    /// for when the vault holds none, so asking for names that aren't there counts too.
+    fn reached(&self, secrets: &[SecretRef]) -> Vec<String> {
+        let doc = self.snapshot().ok();
+        secrets
+            .iter()
+            .map(|secret| {
+                doc.as_ref()
+                    .and_then(|doc| doc.find_ref(secret))
+                    .map_or_else(|| format!("?{}", secret.label()), |record| record.id.clone())
+            })
+            .collect()
     }
 
     fn handle(&self, mut stream: UnixStream) {
@@ -473,7 +561,8 @@ impl Server {
                 self.finish(stream, peer, "list", None, result)
             }
             Request::Totp { secret } => {
-                let result = self.snapshot().and_then(|doc| {
+                let result = self.admit_relayed(peer, relay::Op::Totp, || self.reached(std::slice::from_ref(&secret)));
+                let result = result.and_then(|()| self.snapshot()).and_then(|doc| {
                     let (code, record) = vault::totp_code(&doc, &secret)?;
                     let mut event = AuditEvent::named("totp", &record.name, "ok");
                     event.secret_id = Some(record.id.clone());
@@ -518,6 +607,7 @@ impl Server {
                     // Anyone can seal to the intake key, so replacing an API key's value would also
                     // replace its rule and could send that name's agent traffic to another host.
                     // A sealed login (a new sign-in) is the vault's to renew from the start.
+                    self.admit_relayed(peer, relay::Op::AddSealed, Vec::new)?;
                     if replace && kinds::spec(kind).is_none() {
                         return Err(VaultError::SealedInvalid(format!(
                             "a sealed value can't replace a stored {}; only a kind with fixed hosts (claude_plan, codex_login, grok_login, google_ai_login) can be replaced this way",
@@ -551,8 +641,9 @@ impl Server {
                         leasable: sealed.leasable,
                         value: sealed.value,
                     };
-                    self.with_vault(|vault| vault.put(new, replace))
-                        .map(|(secret, backup, replaced)| AddSealedReply { ok: true, secret, replaced, backup })
+                    let stored = self.with_vault(|vault| vault.put(new, replace, peer.envelope.relayed));
+                    self.note_relayed_refusal(peer, relay::Op::AddSealed, &stored);
+                    stored.map(|(secret, backup, replaced)| AddSealedReply { ok: true, secret, replaced, backup })
                 })();
                 self.finish(stream, peer, "add_sealed", Some(&name), result)
             }
@@ -618,6 +709,7 @@ impl Server {
             }
             Request::Status => {
                 let guard = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+                let holds = guard.as_ref().map(|vault| (vault.vault_id().to_string(), vault.holds()));
                 let opened = guard.as_ref().map(|vault| {
                     let mut checkpoint = self.audit_check.lock().unwrap_or_else(|e| e.into_inner());
                     match audit::check(&self.paths.audit_log, &mut checkpoint, Some(vault.audit_head())) {
@@ -629,6 +721,14 @@ impl Server {
                 let mirror = fs::read(&self.paths.mirror_state)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<MirrorState>(&bytes).ok());
+                let now = crate::now_unix();
+                let mut relayed = self.relay.lock().unwrap_or_else(|e| e.into_inner()).report(now);
+                if let Some((vault_id, holds)) = holds {
+                    let live: Vec<&crate::backup::Hold> =
+                        holds.holds.iter().filter(|h| h.vault_id == vault_id && h.until > now).collect();
+                    relayed.held_backups = live.len();
+                    relayed.held_until = live.iter().map(|h| h.until).max().map(crate::rfc3339_of);
+                }
                 self.audit(with_peer(AuditEvent::new("status", "ok"), peer));
                 reply(
                     stream,
@@ -644,6 +744,7 @@ impl Server {
                         restore_point: vault::has_restore_point(&self.paths),
                         vault: opened,
                         mirror,
+                        relayed: Some(relayed),
                     },
                 )
             }
@@ -718,12 +819,24 @@ impl Server {
                 self.finish(stream, peer, "add", Some(&name), result)
             }
             Request::Delete { secret } => {
-                let result = self.with_vault(|vault| vault.delete(&secret)).map(|backup| BackupReply { ok: true, backup });
+                let result = self
+                    .admit_relayed(peer, relay::Op::Delete, Vec::new)
+                    .and_then(|()| {
+                        let deleted = self.with_vault(|vault| vault.delete(&secret, peer.envelope.relayed));
+                        self.note_relayed_refusal(peer, relay::Op::Delete, &deleted);
+                        deleted
+                    })
+                    .map(|backup| BackupReply { ok: true, backup });
                 self.finish(stream, peer, "delete", Some(&secret.label()), result)
             }
             Request::Rename { secret, new_name } => {
                 let result = self
-                    .with_vault(|vault| vault.rename(&secret, &new_name))
+                    .admit_relayed(peer, relay::Op::Rename, Vec::new)
+                    .and_then(|()| {
+                        let renamed = self.with_vault(|vault| vault.rename(&secret, &new_name, peer.envelope.relayed));
+                        self.note_relayed_refusal(peer, relay::Op::Rename, &renamed);
+                        renamed
+                    })
                     .map(|(secret, backup)| RenameReply { ok: true, secret, backup });
                 self.finish(stream, peer, "rename", Some(&secret.label()), result)
             }
@@ -818,6 +931,7 @@ impl Server {
                         mirror_dir: vault.mirror_dir().to_string(),
                         vault_id: vault.vault_id().to_string(),
                         generation: vault.generation(),
+                        keep_generations: vault.held_generations(),
                     })
                 });
                 self.finish(stream, peer, "mirror-plan", None, result)
@@ -867,6 +981,7 @@ impl Server {
         let result = (|| -> Result<LeaseReply, VaultError> {
             let terms = lease::terms(job, recipient, ttl_seconds, crate::now_unix())?;
             lease::check_secrets(secrets)?;
+            self.admit_relayed(peer, relay::Op::Lease, || self.reached(secrets))?;
             let doc = self.snapshot()?;
             let (records, missing) = lease::choose(&doc, secrets)?;
             let mut sealed = Vec::with_capacity(records.len());

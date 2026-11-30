@@ -318,7 +318,8 @@ impl Vault {
     /// file and the audit log, and returns it. A failure is the alarm of R19: audit entry,
     /// `status`, the log.
     fn backup_now(&mut self) -> BackupStatus {
-        let status = match backup::write_and_verify(&self.doc, &self.paths.local_backups) {
+        let keep = self.held_generations();
+        let status = match backup::write_and_verify(&self.doc, &self.paths.local_backups, &keep) {
             Ok(status) => status,
             Err(error) => BackupStatus {
                 file: String::new(),
@@ -357,6 +358,79 @@ impl Vault {
         Ok(())
     }
 
+    /// The backups held for relayed deletes and replaces (`backup::Holds`), as saved.
+    pub fn holds(&self) -> backup::Holds {
+        fs::read(&self.paths.backup_holds).map(|bytes| backup::Holds::from_json(&bytes)).unwrap_or_default()
+    }
+
+    /// This vault's generations held now, which no prune removes (here or in the mirror).
+    pub fn held_generations(&self) -> Vec<u64> {
+        self.holds().generations(&self.doc.vault_id, crate::now_unix())
+    }
+
+    /// Before a relayed delete or replace (#9837, audit run 2, lead 9): keeps the backup that still
+    /// holds the record, for `backup::HOLD_SECS`, however many changes follow. A held backup that
+    /// already holds the record at this version is enough, so a run of deletes needs one. When
+    /// the vault already keeps its most held backups, the relayed change is refused.
+    fn hold_before(&mut self, record_key: &str) -> Result<(), VaultError> {
+        let now = crate::now_unix();
+        let mut holds = self.holds();
+        holds.trim(now);
+        if holds.covers(&self.doc.vault_id, record_key, now) {
+            return Ok(());
+        }
+        if self.needs_backup() {
+            let status = self.backup_now();
+            if !status.ok {
+                return Err(VaultError::BackupFailed(status.detail));
+            }
+        }
+        let backup = self.doc.last_backup.clone().ok_or(VaultError::NoBackup)?;
+        let bytes = fs::metadata(&backup.file)
+            .map(|meta| meta.len())
+            .map_err(|e| VaultError::BackupFailed(format!("can't read {}: {e}", backup.file)))?;
+        holds.room_for(bytes, now).map_err(VaultError::RelayedLimit)?;
+        let until = now.saturating_add(backup::HOLD_SECS);
+        holds.add(backup::Hold {
+            vault_id: self.doc.vault_id.clone(),
+            generation: backup.generation,
+            until,
+            bytes,
+            held: self.doc.records.iter().map(backup::held_key).collect(),
+        });
+        store::write_atomic(&self.paths.backup_holds, &holds.to_json())?;
+        let mut event = AuditEvent::new("hold-backup", "ok");
+        event.detail = Some(format!(
+            "generation {} kept until {} for a delete or replace Volgenic's server relayed: {}",
+            backup.generation,
+            crate::rfc3339_of(until),
+            backup.file
+        ));
+        event.relayed = true;
+        let _ = self.audit(event);
+        Ok(())
+    }
+
+    /// A relayed add or rename may grow the vault only up to `relay::RELAYED_FILL_LIMIT` (#9837,
+    /// audit run 2, lead 7), so the person's own changes always fit. `before` is the size before
+    /// the change, `after` with it in place; a change that doesn't grow the vault always passes.
+    fn check_relayed_fill(&mut self, before: usize, after: usize) -> Result<(), VaultError> {
+        if after > before && after.saturating_add(4096) > crate::relay::RELAYED_FILL_LIMIT {
+            self.reload()?;
+            return Err(VaultError::RelayedLimit(format!(
+                "changes Volgenic's server relays may fill the vault to {} MiB of the {} MiB it holds, so your own changes always fit, and this one would pass that; delete secrets you don't need",
+                crate::relay::RELAYED_FILL_LIMIT / (1024 * 1024),
+                backup::MAX_VAULT_PLAINTEXT / (1024 * 1024),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The vault's size, measured as its backup's plaintext (`check_fits`'s measure).
+    fn measured(&mut self) -> Result<usize, VaultError> {
+        backup::plaintext_size(&self.doc, &self.doc.records)
+    }
+
     /// Confirms the Recovery Kit with the recovery key the person typed back (R17). Returns the
     /// kit file's path for the command-line tool to delete.
     pub fn confirm_kit(&mut self, typed: SecretValue) -> Result<(BackupStatus, Option<String>), VaultError> {
@@ -381,14 +455,21 @@ impl Vault {
 
     /// Stores a new secret (R5, R7, R17, R27).
     pub fn add(&mut self, new: NewSecret) -> Result<(SecretSummary, BackupStatus), VaultError> {
-        self.put(new, false).map(|(summary, status, _)| (summary, status))
+        self.put(new, false, false).map(|(summary, status, _)| (summary, status))
     }
 
     /// Stores a secret, or with `replace`, replaces the value (and rule, site or username) of the
     /// secret already stored under that name, which must be of the same kind: its id stays, and
-    /// its version goes up by one. Returns whether it replaced one (`add_sealed`, R40).
-    pub fn put(&mut self, new: NewSecret, replace: bool) -> Result<(SecretSummary, BackupStatus, bool), VaultError> {
-        self.put_as(new, replace, None)
+    /// its version goes up by one. Returns whether it replaced one (`add_sealed`, R40). `relayed`:
+    /// Volgenic's server relayed it, so it may fill the vault only to `relay::RELAYED_FILL_LIMIT`,
+    /// and a replace first holds the backup with the old value (#9837).
+    pub fn put(
+        &mut self,
+        new: NewSecret,
+        replace: bool,
+        relayed: bool,
+    ) -> Result<(SecretSummary, BackupStatus, bool), VaultError> {
+        self.put_as(new, replace, None, relayed)
     }
 
     /// The default length of a generated password: about 123 bits.
@@ -421,7 +502,7 @@ impl Vault {
             value: SecretValue::random_password(length)?,
         };
         let made = format!("password of {length} characters made by the vault");
-        self.put_as(new, false, Some(("generate-login", made))).map(|(summary, status, _)| (summary, status))
+        self.put_as(new, false, Some(("generate-login", made)), false).map(|(summary, status, _)| (summary, status))
     }
 
     /// `put`, with the audit line's event and an addition to its detail when the caller names them.
@@ -430,11 +511,19 @@ impl Vault {
         new: NewSecret,
         replace: bool,
         event_as: Option<(&str, String)>,
+        relayed: bool,
     ) -> Result<(SecretSummary, BackupStatus, bool), VaultError> {
         self.reload()?;
         self.ready_for_change()?;
         let name = new.name.clone();
         let existing = self.doc.records.iter().position(|record| record.name == name);
+        let before = if relayed { Some(self.measured()?) } else { None };
+        if let (true, true, Some(index)) = (relayed, replace, existing) {
+            if self.doc.records[index].kind == new.kind {
+                let key = backup::held_key(&self.doc.records[index]);
+                self.hold_before(&key)?;
+            }
+        }
         let replaced = match existing {
             Some(_) if !replace => return Err(VaultError::NameTaken(new.name)),
             Some(index) if self.doc.records[index].kind != new.kind => return Err(VaultError::WrongKind),
@@ -453,7 +542,10 @@ impl Vault {
                 false
             }
         };
-        self.check_fits()?;
+        let after = self.check_fits()?;
+        if let Some(before) = before {
+            self.check_relayed_fill(before, after)?;
+        }
         let record = self.doc.find(&name).ok_or(VaultError::VaultFileCorrupt)?;
         let summary = record.summary();
         let (event_name, detail) = match event_as {
@@ -463,6 +555,7 @@ impl Vault {
         let mut event = AuditEvent::named(event_name, &record.name, "ok");
         event.secret_id = Some(record.id.clone());
         event.detail = Some(detail);
+        event.relayed = relayed;
         let status = self.commit(event)?;
         Ok((summary, status, replaced))
     }
@@ -797,7 +890,7 @@ impl Vault {
     /// exactly, with the change in place; 4 KiB covers what the next commit changes (the audit
     /// head, the generation, the timestamp). A change that doesn't fit is dropped: the vault goes
     /// back to what is on disk.
-    fn check_fits(&mut self) -> Result<(), VaultError> {
+    fn check_fits(&mut self) -> Result<usize, VaultError> {
         let measured = backup::plaintext_size(&self.doc, &self.doc.records);
         if measured.as_ref().map_or(true, |size| size.saturating_add(4096) > backup::MAX_VAULT_PLAINTEXT) {
             self.reload()?;
@@ -809,7 +902,7 @@ impl Vault {
                 )),
             });
         }
-        Ok(())
+        measured
     }
 
     /// Imports the host's existing Claude plan tokens on an upgrade (R41), in one change: a plan
@@ -1071,11 +1164,12 @@ impl Vault {
         Ok((summary, false, Some(status)))
     }
 
-    /// Deletes a secret. Earlier backup generations still hold it (R18).
-    pub fn delete(&mut self, secret: &SecretRef) -> Result<BackupStatus, VaultError> {
+    /// Deletes a secret. Earlier backup generations still hold it (R18); after a delete Volgenic's
+    /// server relayed (`relayed`), one is held for `backup::HOLD_SECS` (#9837).
+    pub fn delete(&mut self, secret: &SecretRef, relayed: bool) -> Result<BackupStatus, VaultError> {
         self.reload()?;
         self.ready_for_change()?;
-        let (name, id) = match self.doc.find_ref(secret) {
+        let found = match self.doc.find_ref(secret) {
             // A wallet's key is the only way to its funds: deleting it isn't a socket request
             // anyone with the owner's user ID can make (#7440). A restore can still bring back a
             // generation without it.
@@ -1084,19 +1178,32 @@ impl Vault {
                     "a wallet holds money and its key exists only in this vault, so it isn't deleted".into(),
                 ));
             }
-            Some(record) => (record.name.clone(), record.id.clone()),
+            Some(record) => (record.name.clone(), record.id.clone(), backup::held_key(record)),
             None => return Err(secret.not_found()),
         };
+        let (name, id, key) = found;
+        if relayed {
+            self.hold_before(&key)?;
+        }
         self.doc.records.retain(|record| record.id != id);
         let mut event = AuditEvent::named("delete", &name, "ok");
         event.secret_id = Some(id);
+        event.relayed = relayed;
         self.commit(event)
     }
 
-    /// Renames a secret. Its id, rule and value stay; its version goes up by one.
-    pub fn rename(&mut self, secret: &SecretRef, new_name: &str) -> Result<(SecretSummary, BackupStatus), VaultError> {
+    /// Renames a secret. Its id, rule and value stay; its version goes up by one. One Volgenic's
+    /// server relayed (`relayed`) may lengthen a name only while the vault is under
+    /// `relay::RELAYED_FILL_LIMIT` (#9837).
+    pub fn rename(
+        &mut self,
+        secret: &SecretRef,
+        new_name: &str,
+        relayed: bool,
+    ) -> Result<(SecretSummary, BackupStatus), VaultError> {
         self.reload()?;
         self.ready_for_change()?;
+        let before = if relayed { Some(self.measured()?) } else { None };
         model::validate_name(new_name)?;
         if self.doc.find(new_name).is_some() {
             return Err(VaultError::NameTaken(new_name.into()));
@@ -1113,9 +1220,20 @@ impl Vault {
         record.version += 1;
         record.updated_at = Some(now);
         let summary = record.summary();
+        if let Some(before) = before {
+            let after = match self.measured() {
+                Ok(after) => after,
+                Err(error) => {
+                    self.reload()?;
+                    return Err(error);
+                }
+            };
+            self.check_relayed_fill(before, after)?;
+        }
         let mut event = AuditEvent::named("rename", &old_name, "ok");
         event.secret_id = Some(summary.id.clone());
         event.detail = Some(format!("renamed to {new_name:?}, version {}", summary.version));
+        event.relayed = relayed;
         let status = self.commit(event)?;
         Ok((summary, status))
     }

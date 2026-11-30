@@ -47,6 +47,9 @@ pub struct AuditEvent {
     /// to lines here. The caller's own text: printable, at most 128 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The host daemon relayed the request from Volgenic's server (`protocol::Envelope`, #9837).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
 }
 
 impl AuditEvent {
@@ -487,4 +490,19 @@ pub fn read_all(log: &Path, recorded: Option<&str>) -> Result<(Vec<AuditLine>, C
     let mut lines = Vec::new();
     let cp = full_check(log, recorded, &mut |line| lines.push(line))?;
     Ok((lines, cp))
+}
+
+/// Every readable line of every file, oldest first, without checking the chain: for a summary
+/// that only reads (the relayed caps' lease history, #9837). A line that doesn't parse is skipped.
+pub fn scan(log: &Path, visit: &mut dyn FnMut(AuditLine)) -> Result<(), VaultError> {
+    for segment in open_segments(log)? {
+        let reader = BufReader::with_capacity(256 * 1024, &segment.file);
+        for line in reader.split(b'\n') {
+            let Ok(bytes) = line else { break };
+            if let Ok(parsed) = serde_json::from_slice::<AuditLine>(&bytes) {
+                visit(parsed);
+            }
+        }
+    }
+    Ok(())
 }

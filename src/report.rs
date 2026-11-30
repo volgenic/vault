@@ -207,6 +207,10 @@ pub struct StatusJson {
     pub audit: Option<AuditJson>,
     /// The intake key; null unless the daemon answered with a vault that has one.
     pub intake: Option<IntakeJson>,
+    /// What Volgenic's server relayed in the last hour against the vault's caps, held backups and
+    /// recent refusals (#9837): operations, counts and times, never a name. Null unless the
+    /// daemon answered with it.
+    pub relayed: Option<crate::relay::RelayedStatus>,
     pub problems: Vec<Problem>,
 }
 
@@ -533,6 +537,7 @@ pub fn gather_status(paths: &Paths) -> StatusJson {
         boot: install::boot_state(paths, uid, owner.as_ref().map(|o| o.name.as_str())),
         audit,
         intake,
+        relayed: reply.as_ref().ok().and_then(|r| r.relayed.clone()),
         problems: Vec::new(),
     };
     status.problems = diagnose(&status, uid);

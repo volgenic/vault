@@ -67,6 +67,10 @@ pub struct Paths {
     pub mirror_state: PathBuf,
     /// What upstream replies said about each credential (`health`): ids, states and times only.
     pub health_state: PathBuf,
+    /// What Volgenic's server relayed in the last hour, and refusals (`relay`): ops, times and ids.
+    pub relayed_state: PathBuf,
+    /// The backups held for relayed deletes and replaces (`backup::Holds`).
+    pub backup_holds: PathBuf,
     pub local_backups: PathBuf,
     pub socket_dir: PathBuf,
     pub socket: PathBuf,
@@ -116,6 +120,8 @@ impl Paths {
             restore_point_info: dir.join("restore-point.json"),
             mirror_state: dir.join("mirror.json"),
             health_state: dir.join("health.json"),
+            relayed_state: dir.join("relayed.json"),
+            backup_holds: dir.join("holds.json"),
             local_backups: base.join("vault-backups"),
             socket: socket_dir.join("vault.sock"),
             daemon_log: log_dir.join("vault.log"),
