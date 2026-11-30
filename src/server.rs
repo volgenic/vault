@@ -698,9 +698,9 @@ impl Server {
                 });
                 self.finish(stream, peer, "wallet-create", Some(&name), result)
             }
-            Request::WalletCaps { secret, caps, recovery_key } => {
+            Request::WalletCaps { secret, caps, recovery_key, version } => {
                 let result = self
-                    .with_vault(|vault| vault.set_wallet_caps(&secret, caps, recovery_key))
+                    .with_vault(|vault| vault.set_wallet_caps(&secret, caps, recovery_key, version))
                     .map(|(secret, backup)| WalletReply { ok: true, secret, backup });
                 self.finish(stream, peer, "wallet-caps", Some(&secret.label()), result)
             }
@@ -727,10 +727,10 @@ impl Server {
                     .map(|(secret, backup)| RenameReply { ok: true, secret, backup });
                 self.finish(stream, peer, "rename", Some(&secret.label()), result)
             }
-            Request::SetRule { secret, header, query, recovery_key } => {
+            Request::SetRule { secret, header, query, recovery_key, version } => {
                 let result = crate::protocol::key_spec(header.as_deref(), query.as_deref())
                     .and_then(rules::parse_placement)
-                    .and_then(|placement| self.with_vault(|vault| vault.set_rule(&secret, placement, recovery_key)))
+                    .and_then(|placement| self.with_vault(|vault| vault.set_rule(&secret, placement, recovery_key, version)))
                     .map(|(secret, was, backup)| SetRuleReply { ok: true, secret, was, backup });
                 self.finish(stream, peer, "set-rule", Some(&secret.label()), result)
             }
