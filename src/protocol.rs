@@ -169,11 +169,16 @@ pub struct Envelope {
     pub protocol: u32,
     /// Exactly as the caller sent it, to echo back.
     pub request_id: Option<serde_json::Value>,
+    /// `"relayed": true`: the host daemon passed this request on from Volgenic's server, so the
+    /// vault's caps on relayed requests apply (`relay`, #9837). The host sets it on every request
+    /// it relays, after the server's own fields, which it never passes through, so the server
+    /// can't leave it out. The person's own callers don't send it.
+    pub relayed: bool,
 }
 
 impl Default for Envelope {
     fn default() -> Self {
-        Envelope { protocol: 1, request_id: None }
+        Envelope { protocol: 1, request_id: None, relayed: false }
     }
 }
 
@@ -197,6 +202,8 @@ pub fn parse_envelope(line: &[u8]) -> (Envelope, Result<(), VaultError>) {
         protocol: Option<serde_json::Value>,
         #[serde(default)]
         request_id: Option<serde_json::Value>,
+        #[serde(default)]
+        relayed: Option<serde_json::Value>,
     }
     let Ok(wire) = serde_json::from_slice::<Wire>(line) else {
         return (Envelope::default(), Err(VaultError::BadRequest("not a JSON object".into())));
@@ -215,11 +222,23 @@ pub fn parse_envelope(line: &[u8]) -> (Envelope, Result<(), VaultError>) {
         None => Some(1),
         Some(value) => value.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v >= 1),
     };
-    let envelope = Envelope { protocol: protocol.unwrap_or(1), request_id: request_id.filter(|_| id_ok) };
+    // Only `true` marks a relayed request; anything but true, false or null is malformed.
+    let relayed = match &wire.relayed {
+        None | Some(serde_json::Value::Null) => Some(false),
+        Some(serde_json::Value::Bool(relayed)) => Some(*relayed),
+        Some(_) => None,
+    };
+    let envelope = Envelope {
+        protocol: protocol.unwrap_or(1),
+        request_id: request_id.filter(|_| id_ok),
+        // A malformed mark is refused below; until then it counts as relayed.
+        relayed: relayed.unwrap_or(true),
+    };
     let result = match protocol {
         _ if !id_ok => Err(VaultError::BadRequest(
             "request_id is a string of 1 to 128 printable ASCII characters, or a whole number".into(),
         )),
+        _ if relayed.is_none() => Err(VaultError::BadRequest("relayed is true or false".into())),
         None => Err(VaultError::BadRequest("protocol is a whole number from 1".into())),
         Some(version) if version > PROTOCOL_VERSION => Err(VaultError::UnsupportedProtocol(version)),
         Some(_) => Ok(()),
@@ -1358,6 +1377,10 @@ pub struct StatusReply {
     pub restore_point: bool,
     pub vault: Option<OpenedStatus>,
     pub mirror: Option<MirrorState>,
+    /// What Volgenic's server relayed in the last hour, against the vault's caps, and recent
+    /// refusals (#9837). Absent from a daemon before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed: Option<crate::relay::RelayedStatus>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1493,6 +1516,10 @@ pub struct MirrorPlanReply {
     pub mirror_dir: String,
     pub vault_id: String,
     pub generation: u64,
+    /// Generations held for relayed deletes and replaces (`backup::Holds`), which the mirror
+    /// keeps too (#9837).
+    #[serde(default)]
+    pub keep_generations: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize)]

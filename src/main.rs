@@ -930,7 +930,44 @@ fn status(paths: &Paths) -> Result<(), VaultError> {
             println!("    {}", printable(change));
         }
     }
+    if let Some(relayed) = &reply.relayed {
+        print_relayed(relayed);
+    }
     Ok(())
+}
+
+/// What Volgenic's server relayed in the last hour against the vault's caps, the backups held for
+/// relayed deletes, and recent refusals (#9837).
+fn print_relayed(relayed: &vault::relay::RelayedStatus) {
+    println!("\nRelayed by Volgenic's server (your own requests are never capped)");
+    let used: Vec<String> = relayed
+        .ops
+        .iter()
+        .map(|op| {
+            let secrets = match (op.secrets_last_hour, op.secrets_cap) {
+                (Some(n), Some(cap)) => format!(", {n} of {cap} secrets"),
+                _ => String::new(),
+            };
+            format!("{} {} of {}{secrets}", op.op.label(), op.last_hour, op.cap)
+        })
+        .collect();
+    println!("  last hour:         {}", used.join("; "));
+    if let Some(last) = relayed.ops.iter().filter_map(|op| op.last_at.as_deref().map(|at| (at, op.op))).max_by_key(|(at, _)| *at) {
+        println!("  last relayed use:  {} {}", last.0, last.1.label());
+    }
+    match (&relayed.held_backups, &relayed.held_until) {
+        (0, _) => println!("  held backups:      none (one is kept 30 days after each relayed delete or replace)"),
+        (n, Some(until)) => println!("  held backups:      {n}, kept 30 days after a relayed delete or replace (the newest until {until})"),
+        (n, None) => println!("  held backups:      {n}"),
+    }
+    if relayed.refusals.is_empty() {
+        println!("  refused:           none in the last 7 days");
+    } else {
+        println!("  refused (last 7 days, newest first):");
+        for refusal in &relayed.refusals {
+            println!("    {}  {}: {}", refusal.at, refusal.op.label(), printable(&refusal.why));
+        }
+    }
 }
 
 /// Text for the terminal with every control character shown as `?`: audit lines and the daemon's

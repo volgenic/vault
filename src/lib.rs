@@ -31,6 +31,7 @@ pub mod model;
 pub mod platform;
 pub mod protocol;
 pub mod proxy;
+pub mod relay;
 pub mod release;
 pub mod report;
 pub mod reserved;
@@ -68,6 +69,15 @@ pub const VERSION_LINE: &str =
 pub fn now_rfc3339() -> String {
     let now = time::OffsetDateTime::now_utc().replace_nanosecond(0).unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     now.format(&time::format_description::well_known::Rfc3339).unwrap_or_else(|_| "unknown".into())
+}
+
+/// A Unix time in seconds, as RFC 3339 in UTC.
+pub fn rfc3339_of(unix: u64) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+        .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Now, in Unix milliseconds (a Tron transaction's times).

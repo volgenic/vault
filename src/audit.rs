@@ -47,6 +47,9 @@ pub struct AuditEvent {
     /// to lines here. The caller's own text: printable, at most 128 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The host daemon relayed the request from Volgenic's server (`protocol::Envelope`, #9837).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
 }
 
 impl AuditEvent {

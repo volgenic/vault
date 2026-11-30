@@ -133,7 +133,7 @@ fn written_for(dir: &Path, vault_id: &str, generation: u64) -> Option<PathBuf> {
 /// twice can never push older generations out. Otherwise a new one is written, read back from
 /// disk, decrypted with the check key and compared byte for byte, and old generations pruned.
 /// Only the daemon calls this, on its own folder `vault-backups/` (R32).
-pub(crate) fn write_and_verify(doc: &VaultDoc, dir: &Path) -> Result<BackupStatus, VaultError> {
+pub(crate) fn write_and_verify(doc: &VaultDoc, dir: &Path, keep: &[u64]) -> Result<BackupStatus, VaultError> {
     ensure_backup_dir(dir)?;
     if let Some(file) = written_for(dir, &doc.vault_id, doc.generation) {
         let check = parse_identity(&doc.check_identity)
@@ -188,7 +188,7 @@ pub(crate) fn write_and_verify(doc: &VaultDoc, dir: &Path) -> Result<BackupStatu
     if reread.as_slice() != plain.as_slice() {
         return Err(VaultError::BackupMismatch);
     }
-    prune(dir, &doc.vault_id);
+    prune(dir, &doc.vault_id, keep);
     Ok(BackupStatus {
         file: file.display().to_string(),
         at: written_at,
@@ -337,12 +337,101 @@ pub fn sha256_file(path: &Path) -> Result<String, VaultError> {
     Ok(hex::encode(Sha256::digest(&data)))
 }
 
-/// Keeps the newest generations and deletes older ones, only files this vault wrote (R18).
-pub fn prune(dir: &Path, vault_id: &str) {
+/// Keeps the newest generations and deletes older ones, only files this vault wrote (R18), except
+/// the generations in `keep`: those held for a relayed delete or replace (`Holds`).
+pub fn prune(dir: &Path, vault_id: &str, keep: &[u64]) {
     let files = list(dir, vault_id);
     if files.len() > KEEP_GENERATIONS {
         for old in &files[..files.len() - KEEP_GENERATIONS] {
+            if generation_of(old).is_some_and(|g| keep.contains(&g)) {
+                continue;
+            }
             let _ = fs::remove_file(old);
         }
+    }
+}
+
+/// How long a backup held for a relayed delete or replace is kept: the person has this long to
+/// notice and restore the secret, however many changes come after (#9837, audit run 2, lead 9).
+pub const HOLD_SECS: u64 = 30 * 24 * 3600;
+
+/// At most this many held backups, and this many bytes of them, at a time. A server that keeps
+/// adding and deleting can't fill the disk or the mirror: past either, relayed deletes and
+/// replaces are refused until the oldest hold ends (the person's own still work).
+pub const MAX_HOLDS: usize = 100;
+pub const MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One backup kept past `KEEP_GENERATIONS`: a vault's generation, until when, its file's size,
+/// and, for the newest hold only, which records it holds (`id:version`), so a run of relayed
+/// deletes needs only one hold.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Hold {
+    pub vault_id: String,
+    pub generation: u64,
+    pub until: u64,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
+}
+
+/// The backups held for relayed deletes and replaces (`holds.json` beside the vault file). Only
+/// numbers and secret ids, never a name or a value.
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+pub struct Holds {
+    #[serde(default)]
+    pub holds: Vec<Hold>,
+}
+
+/// A record as a hold names it: its id and version, which together fix its value.
+pub(crate) fn held_key(record: &Record) -> String {
+    format!("{}:{}", record.id, record.version)
+}
+
+impl Holds {
+    pub fn from_json(bytes: &[u8]) -> Holds {
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    /// Drops the holds that have ended.
+    pub fn trim(&mut self, now: u64) {
+        self.holds.retain(|hold| hold.until > now);
+    }
+
+    /// The generations of `vault_id` held at `now`, for `prune`.
+    pub fn generations(&self, vault_id: &str, now: u64) -> Vec<u64> {
+        self.holds.iter().filter(|h| h.vault_id == vault_id && h.until > now).map(|h| h.generation).collect()
+    }
+
+    /// Whether a held backup of `vault_id` already holds the record at this version.
+    pub fn covers(&self, vault_id: &str, key: &str, now: u64) -> bool {
+        self.holds.iter().any(|h| h.vault_id == vault_id && h.until > now && h.held.iter().any(|k| k == key))
+    }
+
+    /// Whether one more hold of `bytes` fits, or why not.
+    pub fn room_for(&self, bytes: u64, now: u64) -> Result<(), String> {
+        let live: Vec<&Hold> = self.holds.iter().filter(|h| h.until > now).collect();
+        let held: u64 = live.iter().map(|h| h.bytes).sum();
+        if live.len() >= MAX_HOLDS || held.saturating_add(bytes) > MAX_HELD_BYTES {
+            let ends = live.iter().map(|h| h.until).min().map(crate::rfc3339_of).unwrap_or_default();
+            return Err(format!(
+                "the vault keeps the backup from before each delete or replace Volgenic's server relays for {} days, and it already keeps {} of them ({} MiB), its most; it can keep another from {ends}",
+                HOLD_SECS / 86400,
+                live.len(),
+                held / (1024 * 1024)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds a hold. Only the newest hold keeps its list of records.
+    pub fn add(&mut self, hold: Hold) {
+        for older in &mut self.holds {
+            older.held.clear();
+        }
+        self.holds.push(hold);
     }
 }
