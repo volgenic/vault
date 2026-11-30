@@ -203,20 +203,22 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
   | `delete` | 60 | |
   | `rename` | 60 | |
   | `add_sealed` | 2,000 (a password import is one per login) | |
+  | `narrow_rule` | 60 | |
 
   Repeat builds never count against `lease`'s 40 new secrets a day, so taking a person's whole
   leasable set takes days, in plain view; the history starts from the audit log's lease lines
   the first time the daemon starts with these caps.
-  Relayed `add_sealed` and `rename` may grow the vault only to 12 MiB of its 16, so your own
+  Relayed `add_sealed`, `rename` and `narrow_rule` may grow the vault only to 12 MiB of its 16, so your own
   changes (payments, wallets, adds) always fit. Before a relayed `delete`, or an `add_sealed` that
   replaces, the vault keeps the backup that still holds the value for 30 days, past the newest 50,
   locally and in the mirror (at most 100 such backups and 256 MiB; past that, relayed deletes are
   refused until the oldest ends). Your own requests carry no mark and are never capped.
   `vault status` shows the last hour's counts, the held backups and refusals of the last 7 days.
-- **Naming a secret:** `totp`, `proxy`, `delete`, `rename` and `set_rule` take `"name"` or `"id"`, one of them.
+- **Naming a secret:** `totp`, `proxy`, `delete`, `rename`, `set_rule` and `narrow_rule` take `"name"` or `"id"`, one of them.
 - `list` returns `{"ok":true,"secrets":[{"id","name","kind","site","version"}]}`; an `api-key`
   also has `"rule"`, its rule as `vault list` shows it (methods, host, path, and the header or
-  query parameter the key goes in; never the key); a `personal_details` secret also has `"fields":["name","address",...]`, the filled ones, and an
+  query parameter the key goes in, and its limits; never the key) and `"limited"`, true when its
+  rule has any of the limits below; a `personal_details` secret also has `"fields":["name","address",...]`, the filled ones, and an
   `app_secret` has `"app"` and `"leasable"`.
 - `totp` returns `{"ok":true,"id":"...","name":"github-2fa","code":"123456","seconds_left":17}`.
 - `proxy` takes `method`, `path` (with query), optional `headers` (an object) and `body` or
@@ -241,6 +243,37 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
   `ApiKey[]`, a bare `ApiKey`), and a `multipart/` body. The query, with the key in it, is never
   audited or logged: the audit line has the path only, as for every call. `stream` does the same
   for such a key.
+- **Rule limits** (#9841). An API key's rule may also carry, in any `rule` the vault takes
+  (`add_sealed`'s sealed rule, `add`, `narrow_rule`):
+  - `"allow_paths":["/emails","/domains"]`: a request's path must be at or under one of them;
+  - `"deny_paths":["/api/v1/api-keys"]`: a path at or under any of them is refused, and deny
+    wins over allow;
+  - `"query_values":{"Command":["namecheap.domains.getList","namecheap.domains.dns.getHosts"]}`:
+    the query must carry each name exactly once (in any spelling or encoding, it counts; it must
+    be spelled as the rule has it, case aside), with one of the listed values; a body that names
+    it (read as form fields) and a `multipart/` body are refused.
+
+  Paths are clean absolute paths (no `%` escapes, no query) at or under the rule's `path`, at most
+  64 of each and 200 bytes each; they compare on whole segments, ASCII case-insensitively, against
+  the request's path decoded once (so `/API-KEYS` and `/%61pi-keys` are `/api-keys`), and with
+  `deny_paths` a path that isn't plain ASCII once decoded is refused. `query_values` has at most 8
+  names (never the key's own parameter), each with 1 to 64 values of at most 128 printable ASCII
+  characters without spaces or `% + & ; = # ?`, compared case-insensitively against the value
+  decoded once. A request outside the limits is `rule_mismatch`, before anything is sent, for
+  `proxy` and `stream` alike. The rule `vault list` shows names them. `status` answers
+  `"features":["rule_limits"]` from a daemon that has them; vault-file format 11 keeps an older
+  build, which would drop them, from reading the vault at all.
+- **`narrow_rule`** (#9841) replaces an API key's rule with one inside it, with no recovery key,
+  since it can only take authority away:
+  `{"op":"narrow_rule","name":"resend","rule":{"host":"api.resend.com","methods":["GET","POST"],"path":"/","header":"Authorization: Bearer {key}","allow_paths":["/emails","/domains"]}}`.
+  Inside means: the same host, port and key placement (header and format, or query parameter);
+  methods a subset; `path` at or under the stored one; if the stored rule has `allow_paths`, a
+  non-empty list each at or under a stored one; every stored `deny_paths` entry still denied
+  (for the part the new path reaches); every stored `query_values` name kept, with a subset of its
+  values. Anything else is `not_narrower`, and nothing changes. It answers
+  `{"ok":true,"secret":{...},"changed":true,"backup":{...}}` (version up, backed up); the same
+  rule again answers `"changed":false,"backup":null` and changes nothing. Audited
+  (`narrow-rule`), either way. An `api-key` only (`wrong_kind`).
 - **What `proxy` and `stream` refuse** before anything is sent, so an upstream can't be steered
   outside the method, path and host the rule (or kind) allows: method, URL and host override
   headers (`x-http-method-override`, `x-http-method`, `x-method-override`, `x-original-url`,

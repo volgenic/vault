@@ -1280,6 +1280,65 @@ impl Vault {
         Ok((summary, was, status))
     }
 
+    /// Narrows an API key's rule (#9841): the new rule must lie inside the stored one
+    /// (`rules::check_narrower`), so it can only take authority away and needs no recovery key.
+    /// The same rule again changes nothing (no version, no backup). Either way one audit line.
+    /// A relayed one may grow the vault only while it is under `relay::RELAYED_FILL_LIMIT`, as a
+    /// rename may. Returns the summary and the backup, `None` when nothing changed.
+    pub fn narrow_rule(
+        &mut self,
+        secret: &SecretRef,
+        rule: ProxyRule,
+        relayed: bool,
+    ) -> Result<(SecretSummary, Option<BackupStatus>), VaultError> {
+        self.reload()?;
+        self.ready_for_change()?;
+        let before = if relayed { Some(self.measured()?) } else { None };
+        let record = match secret {
+            SecretRef::Name(name) => self.doc.records.iter_mut().find(|record| &record.name == name),
+            SecretRef::Id(id) => self.doc.records.iter_mut().find(|record| &record.id == id),
+        }
+        .ok_or_else(|| secret.not_found())?;
+        if record.kind != Kind::ApiKey {
+            return Err(VaultError::WrongKind);
+        }
+        let stored = record.rule.as_ref().ok_or_else(|| VaultError::InvalidRule("this key has no rule".into()))?;
+        crate::rules::check_narrower(stored, &rule)?;
+        let short = |text: String| -> String {
+            if text.len() <= 1500 { text } else { format!("{}...", text.chars().take(1500).collect::<String>()) }
+        };
+        if *stored == rule {
+            let summary = record.summary();
+            let mut event = AuditEvent::named("narrow-rule", &summary.name, "ok: unchanged");
+            event.secret_id = Some(summary.id.clone());
+            event.relayed = relayed;
+            let _ = self.audit(event);
+            return Ok((summary, None));
+        }
+        let was = short(stored.describe());
+        let now = short(rule.describe());
+        record.rule = Some(rule);
+        record.version += 1;
+        record.updated_at = Some(crate::now_rfc3339());
+        let summary = record.summary();
+        if let Some(before) = before {
+            let after = match self.measured() {
+                Ok(after) => after,
+                Err(error) => {
+                    self.reload()?;
+                    return Err(error);
+                }
+            };
+            self.check_relayed_fill(before, after)?;
+        }
+        let mut event = AuditEvent::named("narrow-rule", &summary.name, "ok");
+        event.secret_id = Some(summary.id.clone());
+        event.detail = Some(format!("was {was}; now {now}; version {}", summary.version));
+        event.relayed = relayed;
+        let status = self.commit(event)?;
+        Ok((summary, Some(status)))
+    }
+
     /// Decrypts the newest local backup with the check key and compares it with the vault (R19).
     pub fn check_newest(&self) -> Result<BackupCheck, VaultError> {
         backup::check_newest(&self.doc, &self.paths.local_backups)

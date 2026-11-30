@@ -33,7 +33,7 @@ use crate::platform::{self, Peer};
 use crate::protocol::{
     self, AddReply, AddSealedReply, AuditReply, BackupReply, ClaimReply, ConfirmKitReply, Envelope, ErrorReply, Framed,
     HealthReply, ImportLoginReply, ImportReply, ImportedLogin, ImportedPlan, ListReply, MirrorPlanReply, OkReply,
-    CancelReply, LeaseReply, LeasedSecret, ProxyReplyOut, ReadBackupReply, RenameReply, Request, SetRuleReply, ResetReply, RestoreReply, SignReply,
+    CancelReply, LeaseReply, LeasedSecret, ProxyReplyOut, ReadBackupReply, NarrowRuleReply, RenameReply, Request, SetRuleReply, ResetReply, RestoreReply, SignReply,
     SignedTx, StatusReply, TotpReply, VerifyBackupReply, WalletReply,
 };
 use crate::proxy::{self, ProxyRequest};
@@ -421,7 +421,8 @@ impl Server {
                 if let VaultError::BackupFailed(why)
                 | VaultError::InvalidRule(why)
                 | VaultError::InvalidSecret(why)
-                | VaultError::RelayedLimit(why) = &error
+                | VaultError::RelayedLimit(why)
+                | VaultError::NotNarrower(why) = &error
                 {
                     event.detail = Some(why.clone());
                 }
@@ -745,6 +746,7 @@ impl Server {
                         vault: opened,
                         mirror,
                         relayed: Some(relayed),
+                        features: crate::protocol::FEATURES.iter().map(|feature| feature.to_string()).collect(),
                     },
                 )
             }
@@ -839,6 +841,18 @@ impl Server {
                     })
                     .map(|(secret, backup)| RenameReply { ok: true, secret, backup });
                 self.finish(stream, peer, "rename", Some(&secret.label()), result)
+            }
+            Request::NarrowRule { secret, rule } => {
+                let result = self
+                    .admit_relayed(peer, relay::Op::NarrowRule, Vec::new)
+                    .and_then(|()| rule.parse())
+                    .and_then(|rule| {
+                        let narrowed = self.with_vault(|vault| vault.narrow_rule(&secret, rule, peer.envelope.relayed));
+                        self.note_relayed_refusal(peer, relay::Op::NarrowRule, &narrowed);
+                        narrowed
+                    })
+                    .map(|(secret, backup)| NarrowRuleReply { ok: true, secret, changed: backup.is_some(), backup });
+                self.finish(stream, peer, "narrow-rule", Some(&secret.label()), result)
             }
             Request::SetRule { secret, header, query, recovery_key, version } => {
                 let result = crate::protocol::key_spec(header.as_deref(), query.as_deref())

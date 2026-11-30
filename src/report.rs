@@ -74,6 +74,9 @@ pub struct DaemonJson {
     pub version: Option<String>,
     /// The vault-file format the daemon writes.
     pub format: Option<u32>,
+    /// What the daemon can do that an older one can't (`protocol::FEATURES`), e.g.
+    /// `rule_limits`; null unless it answered.
+    pub features: Option<Vec<String>>,
     pub socket: String,
     /// The LaunchAgent's plist (macOS) or the systemd user unit (Linux).
     pub service_file: String,
@@ -455,6 +458,7 @@ pub fn gather_status(paths: &Paths) -> StatusJson {
         pid: reply.as_ref().ok().map(|r| r.pid),
         version: reply.as_ref().ok().map(|r| r.version.clone()),
         format: reply.as_ref().ok().map(|r| r.format),
+        features: reply.as_ref().ok().map(|r| r.features.clone()),
         socket: paths.socket.display().to_string(),
         service_file: paths.service_file.display().to_string(),
         service_file_present: std::fs::symlink_metadata(&paths.service_file).is_ok(),

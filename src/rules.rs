@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VaultError;
 
-/// The rule saved with an API key. Its host, port, methods and path can't be edited; delete the
-/// key and add it again (R7). Where the key goes (its header, or its query parameter) can be
-/// changed with the recovery key (`vault rule`, #8940).
+/// The rule saved with an API key. Its host and port can't be edited; delete the key and add it
+/// again (R7). Where the key goes (its header, or its query parameter) can be changed with the
+/// recovery key (`vault rule`, #8940). Its methods, path and limits can only be narrowed, with
+/// no recovery key (`narrow_rule`, `check_narrower`, #9841).
 ///
 /// The key goes into one header (`header_name`, between `header_prefix` and `header_suffix`) or,
 /// when `query_param` is set, into one query parameter (the header fields are then empty).

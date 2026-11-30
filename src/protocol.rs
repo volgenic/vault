@@ -93,6 +93,20 @@
 //!   {"op":"set_rule","id":"<32 hex>","header":"X-Api-Key: {key}","recovery_key":"AGE-SECRET-KEY-1..."}
 //! It answers `{"ok":true,"secret":{...,"rule":"<the new rule>"},"was":"key in header ...","backup":{...}}`.
 //!
+//! **`narrow_rule`** (#9841) replaces an API key's rule with one that lies inside it (same host,
+//! port and key placement, fewer methods, a deeper path, and limits that only take away), with
+//! no recovery key, since it can only take authority away; anything wider is `not_narrower`:
+//!   {"op":"narrow_rule","name":"resend","rule":{"host":"api.resend.com","methods":["GET","POST"],
+//!    "path":"/","header":"Authorization: Bearer {key}","allow_paths":["/emails","/domains"]}}
+//! It answers `{"ok":true,"secret":{...},"changed":true,"backup":{...}}`. Relayed, it is capped
+//! like `rename` (`relay`).
+//!
+//! **Rule limits** (#9841), in any `rule`: `allow_paths` (a request's path must be at or under
+//! one), `deny_paths` (it may not be under any; deny wins) and `query_values`
+//! (`{"Command":["namecheap.domains.getList"]}`: the query must carry each name exactly once
+//! with one of its values). A request outside them is `rule_mismatch` (`rules::check_limits`).
+//! `status` answers `"features":["rule_limits"]`, and `list` gives each `api-key` `"limited"`.
+//!
 //! **`sign`** (`wallet`) signs one token transfer the vault builds itself from those fields,
 //! within the wallet's caps, and answers the signed transaction and, on Ethereum, its ladder (the
 //! same transfer at rising fees, for the relay to send if the first stalls):
@@ -451,6 +465,12 @@ pub enum Request {
         secret: SecretRef,
         new_name: String,
     },
+    /// An API key's rule, narrowed (#9841): the new rule must lie inside the stored one. Needs no
+    /// recovery key, since it can only take authority away.
+    NarrowRule {
+        secret: SecretRef,
+        rule: RuleInput,
+    },
     /// Where an API key goes (#8940): `header` or `query`, exactly one. Needs the recovery key.
     SetRule {
         secret: SecretRef,
@@ -512,6 +532,11 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
     #[derive(Deserialize)]
     struct RenameWire {
         new_name: String,
+    }
+
+    #[derive(Deserialize)]
+    struct NarrowRuleWire {
+        rule: RuleInput,
     }
 
     #[derive(Deserialize)]
@@ -774,6 +799,10 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
         "rename" => Request::Rename {
             secret: named(line)?,
             new_name: serde_json::from_slice::<RenameWire>(line)?.new_name,
+        },
+        "narrow_rule" => Request::NarrowRule {
+            secret: named(line)?,
+            rule: serde_json::from_slice::<NarrowRuleWire>(line)?.rule,
         },
         "set_rule" => {
             let secret = named(line)?;
@@ -1401,7 +1430,16 @@ pub struct StatusReply {
     /// refusals (#9837). Absent from a daemon before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayed: Option<crate::relay::RelayedStatus>,
+    /// What this daemon can do that an older one can't, for Volgenic's server to check before it
+    /// relies on it (`FEATURES`). Empty from a daemon before #9841.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
+
+/// The features `status` reports:
+/// - `rule_limits` (#9841): an API key's rule takes `allow_paths`, `deny_paths` and
+///   `query_values`, `list` says which keys are `limited`, and `narrow_rule` narrows a rule.
+pub const FEATURES: &[&str] = &["rule_limits"];
 
 #[derive(Serialize, Deserialize)]
 pub struct OpenedStatus {
@@ -1454,6 +1492,17 @@ pub struct RenameReply {
     pub ok: bool,
     pub secret: SecretSummary,
     pub backup: BackupStatus,
+}
+
+/// `narrow_rule`'s reply (#9841): the secret as `add_sealed` answers it (its `rule` the narrowed
+/// one, `limited` true when it has limits), whether anything changed, and the backup of the
+/// change (null when the rule was already this one).
+#[derive(Serialize, Deserialize)]
+pub struct NarrowRuleReply {
+    pub ok: bool,
+    pub secret: SecretSummary,
+    pub changed: bool,
+    pub backup: Option<BackupStatus>,
 }
 
 /// `set_rule`'s reply: the secret (its `rule` the new one) and the placement it had before.
