@@ -71,6 +71,7 @@ pub fn check(rule: &ProxyRule, request: &ProxyRequest) -> Result<Checked, VaultE
         return Err(VaultError::BadRequest("request body over 1 MiB".into()));
     }
     rules::check_key_param(rule, query.as_deref(), &headers, &request.body)?;
+    rules::check_limits(rule, &path, query.as_deref(), &headers, &request.body)?;
     Ok(Checked { path, query, headers })
 }
 

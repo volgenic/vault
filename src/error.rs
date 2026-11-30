@@ -83,6 +83,8 @@ pub enum VaultError {
     /// A request Volgenic's server relayed passed one of the vault's limits on relayed requests
     /// (`relay`): which, and when it eases. Nothing was done.
     RelayedLimit(String),
+    /// `narrow_rule` (#9841): the rule given isn't inside the stored one.
+    NotNarrower(String),
 }
 
 impl VaultError {
@@ -140,6 +142,7 @@ impl VaultError {
             SiteMismatch(_) => "site_mismatch",
             ReleaseRefused(_) => "release_refused",
             RelayedLimit(_) => "relayed_limit",
+            NotNarrower(_) => "not_narrower",
         }
     }
 }
@@ -234,6 +237,7 @@ impl fmt::Display for VaultError {
                 f,
                 "refused, nothing was done: {why}. The person at the vault's {MACHINE} can still do it with the `vault` command"
             ),
+            NotNarrower(why) => write!(f, "not narrower than the key's rule, so nothing changed: {why}"),
         }
     }
 }

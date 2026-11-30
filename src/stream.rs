@@ -94,6 +94,7 @@ pub(crate) fn plan(
         rules::check_against_rule(rule, &method, &path_only)?;
         let headers = rules::check_agent_headers(rule, headers)?;
         rules::check_key_param(rule, query.as_deref(), &headers, body)?;
+        rules::check_limits(rule, &path_only, query.as_deref(), &headers, body)?;
         let set = match &rule.query_param {
             Some(_) => Vec::new(),
             None => vec![(rule.header_name.clone(), rule.header_prefix.clone(), rule.header_suffix.clone(), HeaderSource::Token)],

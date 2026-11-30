@@ -275,7 +275,7 @@ pub struct ReplyFrame {
 /// An API key's rule as the person typed it. The daemon parses and checks it (R7); it never
 /// takes a ready-made rule from a caller. Exactly one of `header` (`"Authorization: Bearer
 /// {key}"`) and `query` (a parameter's name, `"ApiKey"`, #8940) says where the key goes.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct RuleInput {
     pub host: String,
     #[serde(default)]
@@ -286,13 +286,27 @@ pub struct RuleInput {
     pub header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// Rule limits (#9841), all optional: paths a request must be under, paths it may not be
+    /// under, and query parameters it must carry with one of the listed values
+    /// (`rules::ProxyRule`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_values: BTreeMap<String, Vec<String>>,
 }
 
 impl RuleInput {
     /// The rule, checked (`rules::parse_rule`).
     pub fn parse(&self) -> Result<crate::rules::ProxyRule, VaultError> {
         let key = key_spec(self.header.as_deref(), self.query.as_deref())?;
-        crate::rules::parse_rule(&self.host, self.port, &self.methods, &self.path, key)
+        let limits = crate::rules::LimitsInput {
+            allow_paths: &self.allow_paths,
+            deny_paths: &self.deny_paths,
+            query_values: &self.query_values,
+        };
+        crate::rules::parse_rule(&self.host, self.port, &self.methods, &self.path, key, limits)
     }
 }
 
