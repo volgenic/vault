@@ -56,7 +56,7 @@ pub fn check(name: &str, kind: Kind, rule: Option<&ProxyRule>) -> Result<(), Vau
     match holds {
         Holds::Kind(wanted) if kind == wanted => Ok(()),
         Holds::Kind(wanted) => Err(VaultError::InvalidSecret(format!(
-            "{shown} is a name the host's model gateway uses, and holds only a {}; this is a {}",
+            "{shown} is a name the host's model gateway uses, and holds only a {}, not kind {}",
             wanted.label(),
             kind.label()
         ))),
