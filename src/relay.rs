@@ -11,8 +11,13 @@
 //! The caps sit far above a busy hour of an agent fleet's work. `totp` and `lease` are also
 //! capped by how many different secrets they reach in the hour, which is what a harvest needs and
 //! normal work doesn't: agents ask for the same few codes and builds lease the same app secrets
-//! over and over. `add_sealed` is capped high because a password import from the person's
-//! browser arrives as one relayed `add_sealed` per login when the vault is on another machine.
+//! over and over. `lease`, which seals the values themselves to a key the server names, is also
+//! capped by the secrets it reaches that the relay hasn't leased in the last 30 days: at most
+//! `NEW_LEASES_PER_DAY` a day. Repeat builds never count against that, a new app's first builds
+//! fit, and a sweep of every leasable secret takes days, in plain view. The history starts from
+//! the audit log's lease lines (`seed`), so the first day after an update isn't all new.
+//! `add_sealed` is capped high because a password import from the person's browser arrives as
+//! one relayed `add_sealed` per login when the vault is on another machine.
 //!
 //! Two more limits hold relayed changes only (`vault`): relayed adds and renames may fill the
 //! vault to `RELAYED_FILL_LIMIT`, so the person's own changes (payments, wallets, adds) always
@@ -22,7 +27,7 @@
 //! Decisions only, over plain values: the daemon keeps a `RelayBook`, saves it to `relayed.json`
 //! after each relayed request (so a restart doesn't reset the counts) and shows its `report`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +40,14 @@ pub const WINDOW_SECS: u64 = 3600;
 /// three quarters of `backup::MAX_VAULT_PLAINTEXT`, which leaves 4 MiB for the person's own
 /// changes however much the server adds.
 pub const RELAYED_FILL_LIMIT: usize = backup::MAX_VAULT_PLAINTEXT / 4 * 3;
+
+/// A secret leased through the relay within this long is one the server already has a use for.
+pub const LEASE_MEMORY_SECS: u64 = 30 * 24 * 3600;
+
+/// At most this many secrets the relay hasn't leased in `LEASE_MEMORY_SECS` may be leased through
+/// it a day (#9837 review): a new app's secrets, or a few apps', fit; a person's whole set doesn't.
+pub const NEW_LEASES_PER_DAY: usize = 40;
+const DAY_SECS: u64 = 24 * 3600;
 
 /// How many refusals `vault status` lists, and for how long.
 const KEEP_REFUSALS: usize = 20;
@@ -75,7 +88,7 @@ impl Op {
 
     /// What a busy hour looks like, and the cap well above it:
     /// - `lease`: one per build or deploy job, each naming that app's secrets; a fleet building
-    ///   all day runs tens of jobs an hour over a few apps.
+    ///   all day runs tens of jobs an hour over a few apps (and `NEW_LEASES_PER_DAY`).
     /// - `totp`: one per sign-in an agent makes, a few sites an hour, some asked twice.
     /// - `delete`, `rename`: the person tidying the vault in Volgenic, and sign-outs.
     /// - `add_sealed`: one per login of a password import (hundreds), or a sign-in.
@@ -116,6 +129,16 @@ pub struct RelayBook {
     uses: VecDeque<Use>,
     #[serde(default)]
     refusals: VecDeque<Refusal>,
+    /// Each secret leased through the relay in the last `LEASE_MEMORY_SECS`: its id and when last.
+    #[serde(default)]
+    leased: BTreeMap<String, u64>,
+    /// The secrets the relay leased for the first time in `LEASE_MEMORY_SECS`, and when, for the
+    /// last day.
+    #[serde(default)]
+    new_leases: VecDeque<(u64, String)>,
+    /// Whether `leased` was started from the audit log (`seed`), once.
+    #[serde(default)]
+    pub seeded: bool,
 }
 
 /// What `vault status` shows: each capped operation's last hour, and the recent refusals.
@@ -142,6 +165,11 @@ pub struct RelayedOpStatus {
     pub secrets_cap: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_at: Option<String>,
+    /// `lease` only: secrets leased for the first time in 30 days, over the last day, and the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_secrets_today: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_secrets_cap: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,6 +197,8 @@ impl RelayBook {
 
     fn trim(&mut self, now: u64) {
         self.uses.retain(|u| Self::counts(u.at, now));
+        self.leased.retain(|_, at| at.saturating_add(LEASE_MEMORY_SECS) > now);
+        self.new_leases.retain(|(at, _)| at.saturating_add(DAY_SECS) > now && *at <= now.saturating_add(DAY_SECS));
         self.refusals.retain(|r| r.at.saturating_add(REFUSALS_FOR_SECS) > now && r.at <= now.saturating_add(WINDOW_SECS));
         while self.refusals.len() > KEEP_REFUSALS {
             self.refusals.pop_front();
@@ -196,6 +226,26 @@ impl RelayBook {
                 eases()
             ));
         }
+        if op == Op::Lease {
+            let fresh = self.fresh(secrets, now);
+            let today = self.new_today(now);
+            if fresh.len() > NEW_LEASES_PER_DAY {
+                return Err(format!(
+                    "Volgenic's server may lease at most {NEW_LEASES_PER_DAY} secrets a day that it hasn't leased in the last {} days, and this request names {} of them",
+                    LEASE_MEMORY_SECS / DAY_SECS,
+                    fresh.len()
+                ));
+            }
+            if today + fresh.len() > NEW_LEASES_PER_DAY {
+                let oldest = self.new_leases.iter().map(|(at, _)| *at).filter(|at| at.saturating_add(DAY_SECS) > now).min();
+                return Err(format!(
+                    "Volgenic's server may lease at most {NEW_LEASES_PER_DAY} secrets a day that it hasn't leased in the last {} days, it has leased {today} today, and this request would add {}; the count goes down from {}",
+                    LEASE_MEMORY_SECS / DAY_SECS,
+                    fresh.len(),
+                    crate::rfc3339_of(oldest.unwrap_or(now).saturating_add(DAY_SECS))
+                ));
+            }
+        }
         if let Some(most) = cap.secrets {
             let mut reached: BTreeSet<&str> = in_window.iter().flat_map(|u| u.secrets.iter().map(String::as_str)).collect();
             reached.extend(secrets.iter().map(String::as_str));
@@ -210,9 +260,47 @@ impl RelayBook {
         Ok(())
     }
 
+    /// The secrets of a lease the relay hasn't leased in `LEASE_MEMORY_SECS`: ids only (a name the
+    /// vault doesn't hold, `?name`, leases nothing).
+    fn fresh<'a>(&self, secrets: &'a [String], now: u64) -> BTreeSet<&'a str> {
+        secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.starts_with('?'))
+            .filter(|id| !self.leased.get(*id).is_some_and(|at| at.saturating_add(LEASE_MEMORY_SECS) > now))
+            .collect()
+    }
+
+    fn new_today(&self, now: u64) -> usize {
+        self.new_leases.iter().filter(|(at, _)| at.saturating_add(DAY_SECS) > now).count()
+    }
+
+    /// Starts the lease history from the audit log's successful lease lines (each secret's id and
+    /// when), once: before this, leases were the relay's alone (core's builds), so a secret leased
+    /// then isn't new to the server.
+    pub fn seed(&mut self, leases: impl IntoIterator<Item = (String, u64)>, now: u64) {
+        for (id, at) in leases {
+            if at.saturating_add(LEASE_MEMORY_SECS) > now {
+                let last = self.leased.entry(id).or_insert(at);
+                *last = (*last).max(at);
+            }
+        }
+        self.seeded = true;
+        self.trim(now);
+    }
+
     /// Counts a relayed request let through.
     pub fn note_use(&mut self, op: Op, secrets: &[String], now: u64) {
         self.trim(now);
+        if op == Op::Lease {
+            let fresh: Vec<String> = self.fresh(secrets, now).into_iter().map(str::to_string).collect();
+            for id in fresh {
+                self.new_leases.push_back((now, id));
+            }
+            for id in secrets.iter().filter(|id| !id.starts_with('?')) {
+                self.leased.insert(id.clone(), now);
+            }
+        }
         let secrets = if op.cap().secrets.is_some() { secrets.to_vec() } else { Vec::new() };
         self.uses.push_back(Use { op, at: now, secrets });
     }
@@ -241,6 +329,8 @@ impl RelayBook {
                     secrets_last_hour: secrets,
                     secrets_cap: cap.secrets,
                     last_at: in_window.iter().map(|u| u.at).max().map(crate::rfc3339_of),
+                    new_secrets_today: (op == Op::Lease).then(|| self.new_today(now)),
+                    new_secrets_cap: (op == Op::Lease).then_some(NEW_LEASES_PER_DAY),
                 }
             })
             .collect();

@@ -948,7 +948,11 @@ fn print_relayed(relayed: &vault::relay::RelayedStatus) {
                 (Some(n), Some(cap)) => format!(", {n} of {cap} secrets"),
                 _ => String::new(),
             };
-            format!("{} {} of {}{secrets}", op.op.label(), op.last_hour, op.cap)
+            let fresh = match (op.new_secrets_today, op.new_secrets_cap) {
+                (Some(n), Some(cap)) => format!(" ({n} of {cap} new today)"),
+                _ => String::new(),
+            };
+            format!("{} {} of {}{secrets}{fresh}", op.op.label(), op.last_hour, op.cap)
         })
         .collect();
     println!("  last hour:         {}", used.join("; "));

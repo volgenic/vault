@@ -125,7 +125,29 @@ pub fn run() -> Result<(), VaultError> {
     let client = proxy::client()?;
     let streamer = Streamer::new()?;
     let health = fs::read(&paths.health_state).map(|bytes| HealthBook::from_json(&bytes)).unwrap_or_default();
-    let relay = fs::read(&paths.relayed_state).map(|bytes| RelayBook::from_json(&bytes)).unwrap_or_default();
+    let mut relay = fs::read(&paths.relayed_state).map(|bytes| RelayBook::from_json(&bytes)).unwrap_or_default();
+    if !relay.seeded {
+        // The relayed caps' lease history starts from the leases the audit log holds (#9837), once.
+        let mut leases = Vec::new();
+        let scanned = audit::scan(&paths.audit_log, &mut |line| {
+            if let (true, true, Some(id)) = (line.event.event == "lease", line.event.outcome == "ok", line.event.secret_id.clone()) {
+                let parsed = time::OffsetDateTime::parse(&line.t, &time::format_description::well_known::Rfc3339);
+                if let Ok(at) = parsed.map(|t| t.unix_timestamp()) {
+                    leases.push((id, u64::try_from(at).unwrap_or(0)));
+                }
+            }
+        });
+        match scanned {
+            Ok(()) => {
+                log(&format!("relayed caps: lease history started from {} audit lines", leases.len()));
+                relay.seed(leases, crate::now_unix());
+                if let Err(error) = store::write_atomic(&paths.relayed_state, &relay.to_json()) {
+                    log(&format!("couldn't save the relayed counts: {}", error.code()));
+                }
+            }
+            Err(error) => log(&format!("relayed caps: couldn't read the audit log for the lease history: {}", error.code())),
+        }
+    }
     match fs::symlink_metadata(&paths.socket) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&paths.socket)?,
         Ok(_) => {

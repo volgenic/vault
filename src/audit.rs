@@ -491,3 +491,18 @@ pub fn read_all(log: &Path, recorded: Option<&str>) -> Result<(Vec<AuditLine>, C
     let cp = full_check(log, recorded, &mut |line| lines.push(line))?;
     Ok((lines, cp))
 }
+
+/// Every readable line of every file, oldest first, without checking the chain: for a summary
+/// that only reads (the relayed caps' lease history, #9837). A line that doesn't parse is skipped.
+pub fn scan(log: &Path, visit: &mut dyn FnMut(AuditLine)) -> Result<(), VaultError> {
+    for segment in open_segments(log)? {
+        let reader = BufReader::with_capacity(256 * 1024, &segment.file);
+        for line in reader.split(b'\n') {
+            let Ok(bytes) = line else { break };
+            if let Ok(parsed) = serde_json::from_slice::<AuditLine>(&bytes) {
+                visit(parsed);
+            }
+        }
+    }
+    Ok(())
+}

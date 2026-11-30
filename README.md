@@ -198,12 +198,15 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
 
   | relayed op | requests an hour | different secrets an hour |
   |---|---|---|
-  | `lease` | 120 | 100 |
+  | `lease` | 120 | 100, and 40 a day it hasn't leased in the last 30 days |
   | `totp` | 120 | 30 |
   | `delete` | 60 | |
   | `rename` | 60 | |
   | `add_sealed` | 2,000 (a password import is one per login) | |
 
+  Repeat builds never count against `lease`'s 40 new secrets a day, so taking a person's whole
+  leasable set takes days, in plain view; the history starts from the audit log's lease lines
+  the first time the daemon starts with these caps.
   Relayed `add_sealed` and `rename` may grow the vault only to 12 MiB of its 16, so your own
   changes (payments, wallets, adds) always fit. Before a relayed `delete`, or an `add_sealed` that
   replaces, the vault keeps the backup that still holds the value for 30 days, past the newest 50,

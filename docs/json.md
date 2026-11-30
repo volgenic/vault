@@ -125,7 +125,8 @@ A list of `{code, severity, sentence, how}`, errors first:
   },
   "relayed": {                         // what Volgenic's server relayed (#9837); null unless the daemon answered with it
     "ops": [                           // each capped op over the last hour: requests, its cap, and for lease and totp different secrets
-      { "op": "lease", "last_hour": 4, "cap": 120, "secrets_last_hour": 6, "secrets_cap": 100, "last_at": "2026-11-30T21:10:04Z" },
+      { "op": "lease", "last_hour": 4, "cap": 120, "secrets_last_hour": 6, "secrets_cap": 100, "last_at": "2026-11-30T21:10:04Z",
+        "new_secrets_today": 2, "new_secrets_cap": 40 },   // lease only: secrets not leased through the relay in the last 30 days, over the last day
       { "op": "totp", "last_hour": 0, "cap": 120, "secrets_last_hour": 0, "secrets_cap": 30 },
       { "op": "delete", "last_hour": 1, "cap": 60, "last_at": "2026-11-30T20:58:41Z" },
       { "op": "rename", "last_hour": 0, "cap": 60 },
