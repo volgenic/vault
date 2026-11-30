@@ -16,6 +16,12 @@
 //! the host do both, for MCP servers and sign-ins), and a freed one can be filled again, but only
 //! with something that sends its traffic where the gateway expects. Records stored before this
 //! check are left as they are.
+//!
+//! What this doesn't stop (open, needs an approval the vault doesn't have yet): a hub that deletes
+//! `openrouter` or `openai` (or a plan or login) and seals **its own** credential for the same
+//! provider under the freed name. The traffic still goes only to the provider, but billed to and
+//! logged in the hub's account there: OpenAI keeps stored Responses in its owner's dashboard
+//! logs, and OpenRouter has opt-in prompt logging, so that account could read agents' prompts.
 
 use crate::error::VaultError;
 use crate::model::Kind;
