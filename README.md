@@ -256,7 +256,8 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
   Paths are clean absolute paths (no `%` escapes, no query) at or under the rule's `path`, at most
   64 of each and 200 bytes each; they compare on whole segments, ASCII case-insensitively, against
   the request's path decoded once (so `/API-KEYS` and `/%61pi-keys` are `/api-keys`), and with
-  `deny_paths` a path that isn't plain ASCII once decoded is refused. `query_values` has at most 8
+  `deny_paths` a path that, decoded once, has a space, a tab, a control byte or non-ASCII, or a
+  segment ending in `.`, is refused (a server could trim or fold it into a denied path). `query_values` has at most 8
   names (never the key's own parameter), each with 1 to 64 values of at most 128 printable ASCII
   characters without spaces or `% + & ; = # ?`, compared case-insensitively against the value
   decoded once. A request outside the limits is `rule_mismatch`, before anything is sent, for

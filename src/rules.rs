@@ -649,8 +649,10 @@ fn under(limit: &str, path: &str) -> bool {
 ///
 /// - Paths compare on the path decoded once (the vault has refused `%25`, encoded slashes and
 ///   dots, and escapes that aren't UTF-8), ASCII case-insensitively, so `/API-KEYS` and
-///   `/%61pi-keys` are `/api-keys`. With `deny_paths`, a path that isn't plain ASCII once
-///   decoded is refused, since a server that folds Unicode could read it as a denied one.
+///   `/%61pi-keys` are `/api-keys`. With `deny_paths`, a path that, once decoded, has anything
+///   but printable ASCII (a space, a tab, a control byte, non-ASCII) or a segment ending in `.`
+///   is refused, since a server that folds Unicode, trims whitespace or strips trailing dots
+///   could read it as a denied one.
 /// - Each `query_values` name must be in the query exactly once, in any spelling or encoding
 ///   (`normalized_param_name`), spelled as the rule has it (case aside), with a value that,
 ///   decoded once (`+` as a space), is one of the listed ones. A body that names it, read as
@@ -667,8 +669,17 @@ pub fn check_limits(
     }
     let mismatch = |why: String| Err(VaultError::RuleMismatch(why));
     let decoded = String::from_utf8_lossy(&percent_decode(path)).to_ascii_lowercase();
-    if !rule.deny_paths.is_empty() && !decoded.is_ascii() {
-        return mismatch(format!("path {path} isn't plain ASCII once decoded, which this key's rule needs"));
+    if !rule.deny_paths.is_empty() {
+        // A server may fold Unicode, trim whitespace or control bytes, or strip a trailing dot
+        // before it routes, and read the path as a denied one (#9841 review: `/api-keys%20`).
+        if !decoded.bytes().all(|b| b.is_ascii_graphic()) {
+            return mismatch(format!(
+                "path {path} has a space, a control character or non-ASCII once decoded, which this key's rule refuses"
+            ));
+        }
+        if decoded.split('/').any(|segment| segment.ends_with('.')) {
+            return mismatch(format!("path {path} has a segment ending in a dot, which this key's rule refuses"));
+        }
     }
     if let Some(denied) = rule.deny_paths.iter().find(|deny| under(&deny.to_ascii_lowercase(), &decoded)) {
         return mismatch(format!("path {path} is under {denied}, which this key's rule refuses"));
