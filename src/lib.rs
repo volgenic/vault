@@ -33,6 +33,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod release;
 pub mod report;
+pub mod reserved;
 pub mod rules;
 pub mod scrub;
 pub mod secret;

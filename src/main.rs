@@ -655,11 +655,14 @@ fn wallet_caps(paths: &Paths, name: &str, per_payment: Option<String>, daily: Op
     let wallet = secret.wallet.as_ref().ok_or(VaultError::WrongKind)?;
     let (chain, current) = (wallet.chain, wallet.caps);
     let caps = caps_from(chain, per_payment.as_deref(), daily.as_deref(), fees, Some(current))?;
-    println!("Changing the caps of wallet {name:?}");
+    println!("Changing the caps of wallet {name:?} (id {})", secret.id);
+    println!("  chain:            {}", chain.label());
+    println!("  address:          {}", wallet.checksummed);
     println!("  now:              {}", current.describe(chain));
     println!("  new:              {}", caps.describe(chain));
     let typed = read_hidden("Paste the recovery key from the kit (AGE-SECRET-KEY-1...), hidden: ")?;
-    let reply = client::wallet_caps(paths, &SecretRef::Name(name.into()), &caps, &typed)?;
+    // By the id and version shown, so a rename meanwhile can't move the caps to another wallet.
+    let reply = client::wallet_caps(paths, &SecretRef::Id(secret.id.clone()), Some(secret.version), &caps, &typed)?;
     drop(typed);
     println!("Caps changed; {:?} is now version {}.", reply.secret.name, reply.secret.version);
     print_wallet(&reply.secret);
@@ -698,7 +701,7 @@ fn set_rule(paths: &Paths, name: &str, header: Option<String>, query: Option<Str
     if secret.kind != Kind::ApiKey {
         return Err(VaultError::WrongKind);
     }
-    println!("Changing where API key {name:?} goes (host, port, methods and path stay as they are)");
+    println!("Changing where API key {name:?} (id {}) goes (host, port, methods and path stay as they are)", secret.id);
     if let Some(rule) = &secret.rule {
         println!("  now: {rule}");
     }
@@ -708,7 +711,15 @@ fn set_rule(paths: &Paths, name: &str, header: Option<String>, query: Option<Str
     }
     println!("  the value isn't shown, and goes to no other host, method or path than before");
     let typed = read_hidden("Paste the recovery key from the kit (AGE-SECRET-KEY-1...), hidden: ")?;
-    let reply = client::set_rule(paths, &SecretRef::Name(name.into()), header.as_deref(), query.as_deref(), &typed)?;
+    // By the id and version shown, as `wallet caps` does.
+    let reply = client::set_rule(
+        paths,
+        &SecretRef::Id(secret.id.clone()),
+        Some(secret.version),
+        header.as_deref(),
+        query.as_deref(),
+        &typed,
+    )?;
     drop(typed);
     println!("Rule changed; {:?} is now version {}.", reply.secret.name, reply.secret.version);
     println!("  was: {}", reply.was);

@@ -189,10 +189,12 @@ pub fn wallet_create(
     call_secret(paths, &SecretRequest::WalletCreate { name, chain, caps, recovery_key }, None, CHANGE_WAIT)
 }
 
-/// Changes a wallet's caps. Needs the recovery key.
+/// Changes a wallet's caps. Needs the recovery key. `version`, the version shown to the person:
+/// the vault refuses the change if the wallet is at another one now (#9836).
 pub fn wallet_caps(
     paths: &Paths,
     secret: &SecretRef,
+    version: Option<u64>,
     caps: &crate::wallet::Caps,
     recovery_key: &SecretValue,
 ) -> Result<WalletReply, VaultError> {
@@ -200,13 +202,15 @@ pub fn wallet_caps(
         SecretRef::Name(name) => (Some(name.as_str()), None),
         SecretRef::Id(id) => (None, Some(id.as_str())),
     };
-    call_secret(paths, &SecretRequest::WalletCaps { name, id, caps, recovery_key }, None, CHANGE_WAIT)
+    call_secret(paths, &SecretRequest::WalletCaps { name, id, caps, recovery_key, version }, None, CHANGE_WAIT)
 }
 
 /// Changes where an API key goes: `header` or `query`, exactly one. Needs the recovery key.
+/// `version` as `wallet_caps`'s.
 pub fn set_rule(
     paths: &Paths,
     secret: &SecretRef,
+    version: Option<u64>,
     header: Option<&str>,
     query: Option<&str>,
     recovery_key: &SecretValue,
@@ -215,7 +219,7 @@ pub fn set_rule(
         SecretRef::Name(name) => (Some(name.as_str()), None),
         SecretRef::Id(id) => (None, Some(id.as_str())),
     };
-    call_secret(paths, &SecretRequest::SetRule { name, id, header, query, recovery_key }, None, CHANGE_WAIT)
+    call_secret(paths, &SecretRequest::SetRule { name, id, header, query, recovery_key, version }, None, CHANGE_WAIT)
 }
 
 pub fn reset(paths: &Paths, recovery_key: Option<&SecretValue>) -> Result<ResetReply, VaultError> {

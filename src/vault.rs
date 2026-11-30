@@ -13,6 +13,7 @@ use crate::backup;
 use crate::details;
 use crate::error::VaultError;
 use crate::keyprotect;
+use crate::reserved;
 use crate::kinds::{self, Renewed};
 use crate::model::{self, BackupStatus, Handover, Kind, Record, SecretRef, SecretSummary, VAULT_FORMAT, VaultDoc};
 use crate::protocol::{BackupCheck, OpenedStatus};
@@ -476,6 +477,8 @@ impl Vault {
                 "the vault makes a wallet's key itself and never takes one: `vault wallet create`".into(),
             ));
         }
+        // A name the model gateway streams by holds only what it expects (#9836).
+        reserved::check(&new.name, new.kind, new.rule.as_ref())?;
         let spec = kinds::spec(new.kind);
         // An app secret names its application; nothing else has one or may be leased (#7446).
         let app = match (new.kind, &new.app) {
@@ -598,6 +601,7 @@ impl Vault {
         self.ready_for_change()?;
         self.check_recovery_key(recovery_key, "wallet-create", name)?;
         model::validate_name(name)?;
+        reserved::check(name, Kind::Wallet, None)?;
         caps.validate(chain)?;
         if self.doc.find(name).is_some() {
             return Err(VaultError::NameTaken(name.into()));
@@ -644,6 +648,7 @@ impl Vault {
         secret: &SecretRef,
         caps: Caps,
         recovery_key: SecretValue,
+        version: Option<u64>,
     ) -> Result<(SecretSummary, BackupStatus), VaultError> {
         self.reload()?;
         self.ready_for_change()?;
@@ -654,6 +659,7 @@ impl Vault {
             SecretRef::Id(id) => self.doc.records.iter_mut().find(|record| &record.id == id),
         }
         .ok_or_else(|| secret.not_found())?;
+        shown_version(record, version)?;
         let info = record.wallet.as_mut().filter(|_| record.kind == Kind::Wallet).ok_or(VaultError::WrongKind)?;
         caps.validate(info.chain)?;
         let before = info.caps;
@@ -1101,6 +1107,8 @@ impl Vault {
             SecretRef::Id(id) => self.doc.records.iter_mut().find(|record| &record.id == id),
         }
         .ok_or_else(|| secret.not_found())?;
+        // Renaming a secret onto a name the model gateway streams by is putting it there (#9836).
+        reserved::check(new_name, record.kind, record.rule.as_ref())?;
         let old_name = std::mem::replace(&mut record.name, new_name.to_string());
         record.version += 1;
         record.updated_at = Some(now);
@@ -1121,6 +1129,7 @@ impl Vault {
         secret: &SecretRef,
         placement: Placement,
         recovery_key: SecretValue,
+        version: Option<u64>,
     ) -> Result<(SecretSummary, String, BackupStatus), VaultError> {
         self.reload()?;
         self.ready_for_change()?;
@@ -1131,6 +1140,7 @@ impl Vault {
             SecretRef::Id(id) => self.doc.records.iter_mut().find(|record| &record.id == id),
         }
         .ok_or_else(|| secret.not_found())?;
+        shown_version(record, version)?;
         if record.kind != Kind::ApiKey {
             return Err(VaultError::WrongKind);
         }
@@ -1273,6 +1283,19 @@ impl Vault {
             audit_problem,
             recent_changes,
         }
+    }
+}
+
+/// A recovery-key change applies only to the record the person was shown (#9836): when the
+/// caller names the version it showed, the record must still be at it. A rename, a replace or
+/// another change since moves the version on, so the approval can't land on something else.
+fn shown_version(record: &Record, version: Option<u64>) -> Result<(), VaultError> {
+    match version {
+        Some(shown) if shown != record.version => Err(VaultError::InvalidSecret(format!(
+            "{:?} changed after it was shown (version {shown}, now {}); nothing was changed, so run the command again",
+            record.name, record.version
+        ))),
+        _ => Ok(()),
     }
 }
 

@@ -72,6 +72,13 @@
 //!    "fee_limit":20000000}
 //!   {"op":"wallet_create","name":"main-wallet","chain":"ethereum","caps":{...},"recovery_key":"AGE-SECRET-KEY-1..."}
 //!   {"op":"wallet_caps","name":"main-wallet","caps":{...},"recovery_key":"AGE-SECRET-KEY-1..."}
+//!   {"op":"wallet_caps","id":"<32 hex>","version":3,"caps":{...},"recovery_key":"AGE-SECRET-KEY-1..."}
+//!
+//! **The recovery key's two changes bind to the record shown** (#9836). The command line sends
+//! `wallet_caps` and `set_rule` by the id it showed, with that record's `version`; the vault
+//! refuses the change when the record is at another version, so a rename or a change made while
+//! the person typed the key can't move their approval onto another wallet or key. `version` is
+//! optional: without it the change applies to whatever holds the name, as before.
 //!
 //! **`set_rule`** (#8940) changes where an API key goes, and nothing else in its rule (host,
 //! port, methods and path stay), with the recovery key, since where the key goes is the owner's
@@ -380,6 +387,9 @@ pub enum Request {
         secret: SecretRef,
         caps: crate::wallet::Caps,
         recovery_key: SecretValue,
+        /// The version the person was shown, when the caller names one (#9836): refused if the
+        /// wallet changed since.
+        version: Option<u64>,
     },
     Status,
     Audit {
@@ -408,6 +418,8 @@ pub enum Request {
         header: Option<String>,
         query: Option<String>,
         recovery_key: SecretValue,
+        /// As `WalletCaps`'s (#9836).
+        version: Option<u64>,
     },
     ConfirmKit {
         recovery_key: SecretValue,
@@ -471,6 +483,8 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
         query: Option<String>,
         #[serde(deserialize_with = "secret_bytes::deserialize")]
         recovery_key: SecretValue,
+        #[serde(default)]
+        version: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -623,6 +637,8 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
         caps: crate::wallet::Caps,
         #[serde(deserialize_with = "secret_bytes::deserialize")]
         recovery_key: SecretValue,
+        #[serde(default)]
+        version: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -723,7 +739,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
         "set_rule" => {
             let secret = named(line)?;
             let w: SetRuleWire = serde_json::from_slice(line)?;
-            Request::SetRule { secret, header: w.header, query: w.query, recovery_key: w.recovery_key }
+            Request::SetRule { secret, header: w.header, query: w.query, recovery_key: w.recovery_key, version: w.version }
         }
         "proxy" => {
             let w: ProxyWire = serde_json::from_slice(line)?;
@@ -845,7 +861,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, serde_json::Error> {
         "wallet_caps" => {
             let secret = named(line)?;
             let w: WalletCapsWire = serde_json::from_slice(line)?;
-            Request::WalletCaps { secret, caps: w.caps, recovery_key: w.recovery_key }
+            Request::WalletCaps { secret, caps: w.caps, recovery_key: w.recovery_key, version: w.version }
         }
         "audit" => Request::Audit { all: serde_json::from_slice::<AuditWire>(line)?.all },
         "add" => {
@@ -921,6 +937,8 @@ pub(crate) enum SecretRequest<'a> {
         caps: &'a crate::wallet::Caps,
         #[serde(serialize_with = "secret_bytes::serialize_ref")]
         recovery_key: &'a SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
     },
     #[serde(rename = "set_rule")]
     SetRule {
@@ -934,6 +952,8 @@ pub(crate) enum SecretRequest<'a> {
         query: Option<&'a str>,
         #[serde(serialize_with = "secret_bytes::serialize_ref")]
         recovery_key: &'a SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
     },
     Reset {
         #[serde(serialize_with = "secret_bytes::serialize_opt_ref")]

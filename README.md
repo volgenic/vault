@@ -318,6 +318,18 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
   (or `"header":"X-Api-Key: {key}"` in place of `query`; exactly one). It changes only where the
   key goes, and answers `{"ok":true,"secret":{...,"rule":"<the new rule>"},"was":"key in header
   ...","backup":{...}}`. A wrong recovery key is `wrong_recovery_key`, and is audited.
+- **The recovery key's changes bind to the record shown** (#9836): `wallet_caps` and `set_rule`
+  take an optional `"version"`, and refuse the change (`invalid_secret`) when the record is at
+  another version. `vault wallet caps` and `vault rule` send the id and version they showed, so a
+  rename or another change while the recovery key is typed can't move it onto another wallet or
+  key. `vault wallet caps` shows the wallet's id, chain and address before it asks.
+- **Reserved names** (#9836): the host's model gateway streams by name, so these names hold only
+  what it expects, whoever adds, imports, seals or renames something onto them:
+  `claude.*` a `claude_plan`, `codex.*` a `codex_login`, `grok.*` a `grok_login`, `google_ai.*` a
+  `google_ai_login`, `mcp.*` an `api-key`, `openrouter` an `api-key` for openrouter.ai and
+  `openai` an `api-key` for api.openai.com (both port 443). Anything else is `invalid_secret`.
+  They can still be renamed and deleted; a freed name takes only the same again
+  (`src/reserved.rs`).
 - The other requests (`status`, `audit`, `add`, `delete`, `rename`, `confirm-kit`, `reset`, `restore`,
   `backup`, `verify-backup`, `read-backup`, `mirror-plan`, `mirror-report`) are what the
   command-line tool and the mirror send; `src/protocol.rs` lists them.
