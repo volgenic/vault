@@ -1,4 +1,4 @@
-# `vault status --json` and `vault install --json`
+# `vault status --json`, `vault install --json` and `vault verify-release --json`
 
 For a program (the host daemon) to read. Information only (R4): versions, paths, states, times
 and counts. **Never a secret value, a secret's name or a recovery key**; the audit log's recent
@@ -145,6 +145,15 @@ The same install as `vault install`, with this object instead of prose:
   "error": null,                       // {code, message} when ok is false
   "platform": "linux",
   "for_restore": false,
+  "release": {                         // the check of the program it installs (#9830); null if it stopped before
+    "checked_by": "installed",         // "installed" (the installed vault's verify-release) | "this_program" (none installed,
+                                       //   or one from before the check) | "same_bytes" | "in_place" (nothing to check)
+    "signed": true,                    // false only for same_bytes, in_place, or a build of your own taking an unsigned one
+    "version": "0.8.1",                // the signed release's version, target and key fingerprint
+    "target": "x86_64-unknown-linux-musl",
+    "key": "SHA256:<the release key's fingerprint>",
+    "installed_version": "0.8.0"       // the installed vault's version, when asked or read: the floor
+  },
   "program": {                         // null if the install stopped before copying the program
     "action": "installed",             // "installed" | "updated" | "reinstalled" (same bytes) | "in_place"
     "path": "/home/node/.local/share/volgenic/bin/vault",
@@ -169,5 +178,31 @@ The same install as `vault install`, with this object instead of prose:
   },
   "problems": [ /* the same as status.problems */ ],
   "status": { /* `vault status --json`, read right after the install; null if it stopped before the program */ }
+}
+```
+
+A program it refuses (not a signed release for this machine, or older than the installed vault)
+ends with `ok: false`, `error.code` `release_refused` and the reason in `error.message`, before
+anything is stopped or replaced: `release` and `program` are null and the installed vault keeps
+running.
+
+## `vault verify-release PROGRAM --json`
+
+Whether this vault (normally the installed one) lets PROGRAM replace it: a release signed by a key
+this vault pins, for this machine, not older than this vault (docs/releasing.md, "What `vault
+install` checks"). `vault install` asks it of the installed vault; a host can ask it before
+running a new program at all. Exits 0 when `ok`, else 1.
+
+```jsonc
+{
+  "schema": 1,
+  "ok": true,
+  "error": null,                       // {code: "release_refused", message} when ok is false
+  "program": "/path/vault-0.8.1-x86_64-unknown-linux-musl/vault",
+  "floor": "0.8.0",                    // this vault's version: the oldest it lets in
+  "signed": true,                      // false only when a build of your own takes an unsigned one
+  "version": "0.8.1",
+  "target": "x86_64-unknown-linux-musl",
+  "key": "SHA256:<the release key's fingerprint>"
 }
 ```

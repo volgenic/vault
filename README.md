@@ -97,12 +97,19 @@ sha256sum -c SHA256SUMS --ignore-missing
 tar xzf vault-0.6.0-x86_64-unknown-linux-musl.tar.gz && vault-0.6.0-x86_64-unknown-linux-musl/vault install
 ```
 
+Each release's program is signed with the vault release key, and `vault install` installs only a
+signed release that isn't older than the installed vault
+([docs/releasing.md](docs/releasing.md), "What `vault install` checks").
+
 Or from source:
 
 ```sh
 cargo build --release
 target/release/vault install
 ```
+
+A build of your own installs unsigned and says so; an installed official release refuses it, so
+remove the installed program first to put one over a release (the vault stays).
 
 No questions, no password, on either system. Running it again with a new build replaces the
 program and restarts the daemon, and keeps the vault. On a new machine: `vault install
@@ -141,7 +148,8 @@ The `vault` tool can't print a secret, so it is safe for any agent on the machin
 
 | Command | What it does |
 |---|---|
-| `vault install [--for-restore] [--json]` | Installs or updates the vault for your user. `--json`: one JSON object instead of prose, for a program ([docs/json.md](docs/json.md)). |
+| `vault install [--for-restore] [--json]` | Installs or updates the vault for your user. `--json`: one JSON object instead of prose, for a program ([docs/json.md](docs/json.md)). Installs only a signed release, not older than the installed vault. |
+| `vault verify-release PROGRAM [--json]` | Whether this vault would let PROGRAM replace it (signed release, this machine, not older). `vault install` asks it of the installed vault. |
 | `vault add NAME --kind api-key --host HOST --method GET --path /v1 --header "Authorization: Bearer {key}"` | Adds an API key with its rule. The value is read at a hidden prompt, or from standard input with `--yes`. The rule is one host (port 443 unless `--port`), its methods, a path prefix, and where the key goes: one header (`--header`, the default `Authorization: Bearer {key}`), or one query parameter instead (`--query ApiKey`, below). |
 | `vault add NAME --kind api-key --host api.namecheap.com --method GET,POST --path /xml.response --query ApiKey` | An API key that goes in the URL's query, for an API that reads it there (Namecheap). The vault puts `ApiKey=<the key, percent-encoded>` first in the query, before the caller's own parameters. `--query` and `--header` can't both be given. |
 | `vault rule NAME --query ApiKey` or `vault rule NAME --header "X-Api-Key: {key}"` | Changes where a stored API key goes, another header or a query parameter; nothing else in its rule (host, port, methods and path stay: delete and add the key again to change those). The value never leaves the vault, and no one types it. Asks for the recovery key, since whoever chooses where the key goes could put it in a field an endpoint stores. Version up, audited (`set-rule`) and backed up. |
