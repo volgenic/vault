@@ -11,6 +11,12 @@
 //! on the way out. A request for a newer protocol than the daemon's is refused with
 //! `unsupported_protocol`.
 //!
+//! **Relayed requests** (#9837). A request may carry `"relayed": true`: the host daemon sets it on
+//! every request it passes on from Volgenic's server. Those are counted against per-hour caps
+//! (`relay`), and past one refused `relayed_limit`; relayed adds and renames may fill the vault
+//! only to `relay::RELAYED_FILL_LIMIT`, and a relayed delete or replace first holds a backup
+//! (`backup::Holds`). Without the mark (the person's own callers) nothing is capped.
+//!
 //! **Naming a secret.** `totp`, `proxy`, `delete` and `rename` take `"name"` or `"id"` (the
 //! secret's stable id from `list`), exactly one of them.
 //!

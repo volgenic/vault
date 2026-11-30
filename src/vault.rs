@@ -418,10 +418,9 @@ impl Vault {
         if after > before && after.saturating_add(4096) > crate::relay::RELAYED_FILL_LIMIT {
             self.reload()?;
             return Err(VaultError::RelayedLimit(format!(
-                "changes Volgenic's server relays may fill the vault to {} MiB of the {} MiB it holds, so your own changes always fit, and this one would pass that; delete secrets you don't need, or add it at the vault's {} with `vault add`",
+                "changes Volgenic's server relays may fill the vault to {} MiB of the {} MiB it holds, so your own changes always fit, and this one would pass that; delete secrets you don't need",
                 crate::relay::RELAYED_FILL_LIMIT / (1024 * 1024),
                 backup::MAX_VAULT_PLAINTEXT / (1024 * 1024),
-                crate::platform::MACHINE
             )));
         }
         Ok(())

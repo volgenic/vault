@@ -413,21 +413,41 @@ impl Server {
     /// caps (`relay`, #9837) before it is carried out; past one it is refused, and the refusal is
     /// kept for `vault status` (the caller's `finish` audits it). `secrets` are what it reaches,
     /// for the caps by secret. The person's own requests pass untouched.
-    fn admit_relayed(&self, caller: &Caller, op: relay::Op, secrets: &[String]) -> Result<(), VaultError> {
+    fn admit_relayed(
+        &self,
+        caller: &Caller,
+        op: relay::Op,
+        secrets: impl FnOnce() -> Vec<String>,
+    ) -> Result<(), VaultError> {
         if !caller.envelope.relayed {
             return Ok(());
         }
+        let secrets = secrets();
         let now = crate::now_unix();
         let mut book = self.relay.lock().unwrap_or_else(|e| e.into_inner());
-        let verdict = book.check(op, secrets, now);
+        let verdict = book.check(op, &secrets, now);
         match &verdict {
-            Ok(()) => book.note_use(op, secrets, now),
+            Ok(()) => book.note_use(op, &secrets, now),
             Err(why) => book.note_refusal(op, why, now),
         }
+        self.save_relay(&book);
+        verdict.map_err(VaultError::RelayedLimit)
+    }
+
+    /// Keeps a relayed change's refusal by the vault's own limits on relayed changes (the fill
+    /// limit, held backups) for `vault status`, as `admit_relayed` keeps a cap's.
+    fn note_relayed_refusal<T>(&self, caller: &Caller, op: relay::Op, result: &Result<T, VaultError>) {
+        if let (true, Err(VaultError::RelayedLimit(why))) = (caller.envelope.relayed, result) {
+            let mut book = self.relay.lock().unwrap_or_else(|e| e.into_inner());
+            book.note_refusal(op, why, crate::now_unix());
+            self.save_relay(&book);
+        }
+    }
+
+    fn save_relay(&self, book: &RelayBook) {
         if let Err(error) = store::write_atomic(&self.paths.relayed_state, &book.to_json()) {
             log(&format!("couldn't save the relayed counts: {}", error.code()));
         }
-        verdict.map_err(VaultError::RelayedLimit)
     }
 
     /// What a request reaches, for the caps by secret: each secret's id, or the name or id asked
@@ -519,7 +539,7 @@ impl Server {
                 self.finish(stream, peer, "list", None, result)
             }
             Request::Totp { secret } => {
-                let result = self.admit_relayed(peer, relay::Op::Totp, &self.reached(std::slice::from_ref(&secret)));
+                let result = self.admit_relayed(peer, relay::Op::Totp, || self.reached(std::slice::from_ref(&secret)));
                 let result = result.and_then(|()| self.snapshot()).and_then(|doc| {
                     let (code, record) = vault::totp_code(&doc, &secret)?;
                     let mut event = AuditEvent::named("totp", &record.name, "ok");
@@ -565,7 +585,7 @@ impl Server {
                     // Anyone can seal to the intake key, so replacing an API key's value would also
                     // replace its rule and could send that name's agent traffic to another host.
                     // A sealed login (a new sign-in) is the vault's to renew from the start.
-                    self.admit_relayed(peer, relay::Op::AddSealed, &[])?;
+                    self.admit_relayed(peer, relay::Op::AddSealed, Vec::new)?;
                     if replace && kinds::spec(kind).is_none() {
                         return Err(VaultError::SealedInvalid(format!(
                             "a sealed value can't replace a stored {}; only a kind with fixed hosts (claude_plan, codex_login, grok_login, google_ai_login) can be replaced this way",
@@ -599,8 +619,9 @@ impl Server {
                         leasable: sealed.leasable,
                         value: sealed.value,
                     };
-                    self.with_vault(|vault| vault.put(new, replace, peer.envelope.relayed))
-                        .map(|(secret, backup, replaced)| AddSealedReply { ok: true, secret, replaced, backup })
+                    let stored = self.with_vault(|vault| vault.put(new, replace, peer.envelope.relayed));
+                    self.note_relayed_refusal(peer, relay::Op::AddSealed, &stored);
+                    stored.map(|(secret, backup, replaced)| AddSealedReply { ok: true, secret, replaced, backup })
                 })();
                 self.finish(stream, peer, "add_sealed", Some(&name), result)
             }
@@ -777,15 +798,23 @@ impl Server {
             }
             Request::Delete { secret } => {
                 let result = self
-                    .admit_relayed(peer, relay::Op::Delete, &[])
-                    .and_then(|()| self.with_vault(|vault| vault.delete(&secret, peer.envelope.relayed)))
+                    .admit_relayed(peer, relay::Op::Delete, Vec::new)
+                    .and_then(|()| {
+                        let deleted = self.with_vault(|vault| vault.delete(&secret, peer.envelope.relayed));
+                        self.note_relayed_refusal(peer, relay::Op::Delete, &deleted);
+                        deleted
+                    })
                     .map(|backup| BackupReply { ok: true, backup });
                 self.finish(stream, peer, "delete", Some(&secret.label()), result)
             }
             Request::Rename { secret, new_name } => {
                 let result = self
-                    .admit_relayed(peer, relay::Op::Rename, &[])
-                    .and_then(|()| self.with_vault(|vault| vault.rename(&secret, &new_name, peer.envelope.relayed)))
+                    .admit_relayed(peer, relay::Op::Rename, Vec::new)
+                    .and_then(|()| {
+                        let renamed = self.with_vault(|vault| vault.rename(&secret, &new_name, peer.envelope.relayed));
+                        self.note_relayed_refusal(peer, relay::Op::Rename, &renamed);
+                        renamed
+                    })
                     .map(|(secret, backup)| RenameReply { ok: true, secret, backup });
                 self.finish(stream, peer, "rename", Some(&secret.label()), result)
             }
@@ -930,7 +959,7 @@ impl Server {
         let result = (|| -> Result<LeaseReply, VaultError> {
             let terms = lease::terms(job, recipient, ttl_seconds, crate::now_unix())?;
             lease::check_secrets(secrets)?;
-            self.admit_relayed(peer, relay::Op::Lease, &self.reached(secrets))?;
+            self.admit_relayed(peer, relay::Op::Lease, || self.reached(secrets))?;
             let doc = self.snapshot()?;
             let (records, missing) = lease::choose(&doc, secrets)?;
             let mut sealed = Vec::with_capacity(records.len());

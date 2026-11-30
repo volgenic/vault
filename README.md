@@ -191,6 +191,25 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
   printable ASCII characters, or a whole number). Every reply, errors included, carries
   `"protocol": 2` and echoes the `request_id` as sent. A request without `protocol` is protocol 1
   and is served the same way. A newer protocol is refused with `unsupported_protocol`.
+- **Relayed requests (#9837).** The host daemon marks each request it passes on from Volgenic's
+  server `"relayed": true` (`true`, `false` or absent; anything else is `bad_request`). The vault
+  counts those over the last hour and refuses one past a cap with `relayed_limit`, a message
+  naming the cap and when the count goes down, and an audit line; nothing is done:
+
+  | relayed op | requests an hour | different secrets an hour |
+  |---|---|---|
+  | `lease` | 120 | 100 |
+  | `totp` | 120 | 30 |
+  | `delete` | 60 | |
+  | `rename` | 60 | |
+  | `add_sealed` | 2,000 (a password import is one per login) | |
+
+  Relayed `add_sealed` and `rename` may grow the vault only to 12 MiB of its 16, so your own
+  changes (payments, wallets, adds) always fit. Before a relayed `delete`, or an `add_sealed` that
+  replaces, the vault keeps the backup that still holds the value for 30 days, past the newest 50,
+  locally and in the mirror (at most 100 such backups and 256 MiB; past that, relayed deletes are
+  refused until the oldest ends). Your own requests carry no mark and are never capped.
+  `vault status` shows the last hour's counts, the held backups and refusals of the last 7 days.
 - **Naming a secret:** `totp`, `proxy`, `delete`, `rename` and `set_rule` take `"name"` or `"id"`, one of them.
 - `list` returns `{"ok":true,"secrets":[{"id","name","kind","site","version"}]}`; an `api-key`
   also has `"rule"`, its rule as `vault list` shows it (methods, host, path, and the header or
