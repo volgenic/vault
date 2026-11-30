@@ -104,10 +104,10 @@ fn install_program(paths: &Paths, exe: &Path) -> Result<&'static str, VaultError
 /// How long the installed program may take to answer `--version` or `verify-release`.
 const ASK_INSTALLED_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// This program's own rules for a release: the keys it pins, its target, and whether it is a
-/// development build (the only kind that lets in an unsigned program).
+/// This program's own rules for a release: the keys it pins, its target, and whether it is an
+/// official release (which never lets in an unsigned program).
 fn own_policy<'a>(keys: &'a [release::PinnedKey], floor: Option<&'a str>) -> Policy<'a> {
-    Policy { keys, floor, target: crate::TARGET, allow_unsigned: cfg!(debug_assertions) }
+    Policy { keys, floor, target: crate::TARGET, allow_unsigned: !crate::OFFICIAL_RELEASE }
 }
 
 fn release_json(checked_by: &'static str, verdict: Verdict, installed_version: Option<String>) -> InstallReleaseJson {
@@ -120,7 +120,7 @@ fn release_json(checked_by: &'static str, verdict: Verdict, installed_version: O
             key: Some(key),
             installed_version,
         },
-        Verdict::UnsignedDevBuild => InstallReleaseJson { checked_by, installed_version, ..Default::default() },
+        Verdict::UnsignedOwnBuild => InstallReleaseJson { checked_by, installed_version, ..Default::default() },
     }
 }
 
@@ -134,7 +134,7 @@ fn release_words(r: &InstallReleaseJson) -> String {
     };
     match (&r.version, &r.key) {
         (Some(version), Some(key)) => format!("{version} signed by release key {key}, {who}"),
-        _ => format!("UNSIGNED development build, {who}; a release build never installs one"),
+        _ => format!("UNSIGNED build of your own, {who}; an official release never installs one"),
     }
 }
 
@@ -158,8 +158,10 @@ fn check_release(paths: &Paths, exe: &Path) -> Result<InstallReleaseJson, VaultE
                 if let Some(answer) = serde_json::from_str::<serde_json::Value>(&text).ok().filter(|v| v["ok"].is_boolean()) {
                     let field = |name: &str| answer[name].as_str().map(str::to_string);
                     if answer["ok"] != true {
-                        let why = answer["error"]["message"].as_str().unwrap_or("no reason given").to_string();
-                        return Err(VaultError::ReleaseRefused(format!("the installed vault refused it: {why}")));
+                        let why = answer["error"]["message"].as_str().unwrap_or("no reason given");
+                        let why = why.strip_prefix("vault program refused: ").unwrap_or(why);
+                        let floor = answer["floor"].as_str().unwrap_or("");
+                        return Err(VaultError::ReleaseRefused(format!("the installed vault {floor} refused it: {why}")));
                     }
                     let verdict = if answer["signed"] == true {
                         Verdict::Signed {
@@ -168,7 +170,7 @@ fn check_release(paths: &Paths, exe: &Path) -> Result<InstallReleaseJson, VaultE
                             key: field("key").unwrap_or_default(),
                         }
                     } else {
-                        Verdict::UnsignedDevBuild
+                        Verdict::UnsignedOwnBuild
                     };
                     return Ok(release_json("installed", verdict, field("floor")));
                 }
@@ -256,7 +258,7 @@ pub fn verify_release(program: &Path, json: bool) -> Result<(), VaultError> {
                 out.target.as_deref().unwrap_or(""),
                 crate::VERSION
             ),
-            _ => println!("OK, UNSIGNED: {} has no release statement; only a development build lets that in", program.display()),
+            _ => println!("OK, UNSIGNED: {} has no release statement; only a build of your own lets that in", program.display()),
         }
     }
     result

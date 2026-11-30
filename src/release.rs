@@ -225,13 +225,14 @@ pub fn same_machine(a: &str, b: &str) -> bool {
 pub enum Verdict {
     /// Signed by a pinned key, and every check passed.
     Signed { version: String, target: String, key: String },
-    /// No statement beside it, accepted only because the checking build is a development
-    /// (debug) build. A release build never accepts this.
-    UnsignedDevBuild,
+    /// No statement beside it, accepted only because the checking build is one of your own, not
+    /// an official release (`OFFICIAL_RELEASE`). An official release never accepts this.
+    UnsignedOwnBuild,
 }
 
 /// What the checker brings: its pinned keys, the oldest version it accepts (the installed
-/// one, when it knows it), its target, and whether it is a development build.
+/// one, when it knows it), its target, and whether it takes an unsigned program (only a build
+/// that isn't an official release does).
 pub struct Policy<'a> {
     pub keys: &'a [PinnedKey],
     pub floor: Option<&'a str>,
@@ -242,7 +243,7 @@ pub struct Policy<'a> {
 /// The decision for one program: its bytes, and the statement and signature found beside it.
 pub fn check(program: &[u8], statement: Option<&str>, signature: Option<&str>, policy: &Policy) -> Result<Verdict, String> {
     let (statement, signature) = match (statement, signature) {
-        (None, None) if policy.allow_unsigned => return Ok(Verdict::UnsignedDevBuild),
+        (None, None) if policy.allow_unsigned => return Ok(Verdict::UnsignedOwnBuild),
         (None, _) => return Err(format!("no signed release statement ({STATEMENT_FILE}) beside the program")),
         (Some(_), None) => return Err(format!("the release statement has no signature ({SIGNATURE_FILE})")),
         (Some(s), Some(g)) => (s, g),

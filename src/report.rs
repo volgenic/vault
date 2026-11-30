@@ -588,8 +588,8 @@ pub struct InstallReleaseJson {
     /// the new program checked its own release), `same_bytes` (the installed program again) or
     /// `in_place` (it ran from the installed path): nothing to check for the last two.
     pub checked_by: &'static str,
-    /// Signed by a pinned release key. False only for `same_bytes`, `in_place`, or a development
-    /// build installing an unsigned program.
+    /// Signed by a pinned release key. False only for `same_bytes`, `in_place`, or a build of your
+    /// own (not an official release) taking an unsigned program.
     pub signed: bool,
     /// The signed release's version and target, and the key's fingerprint (`SHA256:...`).
     pub version: Option<String>,

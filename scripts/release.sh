@@ -60,6 +60,9 @@ sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
+# An official release: it installs, and lets in, only a signed vault program (build.rs).
+export VAULT_OFFICIAL_RELEASE=1
+
 DIST="dist"
 mkdir -p "$DIST"
 BUILT=()
@@ -115,7 +118,7 @@ if [ -n "$KEY" ]; then
   done
   rm -f "$allowed"
 else
-  echo "== VAULT_RELEASE_KEY unset: the archives are UNSIGNED, and only a development build of the vault installs them"
+  echo "== VAULT_RELEASE_KEY unset: the archives are UNSIGNED, and no official vault release installs them"
 fi
 
 for i in "${!NAMES[@]}"; do

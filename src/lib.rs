@@ -55,6 +55,10 @@ pub const GIT_COMMIT: &str = env!("VAULT_GIT_COMMIT");
 /// The target this build is for, e.g. `x86_64-unknown-linux-musl` (set by build.rs).
 pub const TARGET: &str = env!("VAULT_TARGET");
 
+/// Built by scripts/release.sh (`VAULT_OFFICIAL_RELEASE=1`): it installs, and lets in, only a vault
+/// program signed by a pinned release key. A build of your own also takes an unsigned one (#9830).
+pub const OFFICIAL_RELEASE: bool = option_env!("VAULT_OFFICIAL_RELEASE").is_some();
+
 /// What `vault --version` prints after the program's name.
 pub const VERSION_LINE: &str =
     concat!(env!("CARGO_PKG_VERSION"), " (commit ", env!("VAULT_GIT_COMMIT"), ", ", env!("VAULT_TARGET"), ")");
