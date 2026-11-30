@@ -1,0 +1,3 @@
+{"vault/add_sealed:name-reuse-after-rename-or-delete-changes-kind-and-destination": ["vault/add_sealed:sealed-leasable-flag-and-relayed-name-reuse-defeat-R40-app-secret"],
+ "vault:main.rs:wallet_caps:name-resolved-twice": ["recovery-key-ops-bound-to-mutable-name:wallet_caps:set_rule", "vault/wallet-caps:approval-bound-to-name-not-wallet"],
+ "scrub.rs/needles/whole-aligned-forms-miss-partial-shifted-and-reencoded-echo": ["src/scrub.rs:needles:base64-only-at-key-alignment"]}
