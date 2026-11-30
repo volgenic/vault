@@ -1,0 +1,213 @@
+{
+  "run_id": "vault-run-2",
+  "repo": "volgenic/vault",
+  "target": "/agent/work",
+  "source_ref": {
+    "commit": "f5b223f",
+    "dirty": false
+  },
+  "work_item": 9810,
+  "profile": "standard",
+  "scope_paths": [
+    "src/",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "scripts/release.sh"
+  ],
+  "out_of_scope_paths": [
+    "docs/ (prior audit artifacts and prose; read as context only)",
+    "LICENSE",
+    "README.md (read as design context, not hunted)"
+  ],
+  "budget": {
+    "max_agent_invocations": 48,
+    "task_cap": 60,
+    "wave_limit": 5,
+    "rationale": "volgenic.md scales about 100 runs per 150k lines; the audited production code is about 15.4k lines (src/, build.rs, scripts/release.sh), which gives about 10. Raised to 48 (task cap 60) because this is the secrets store, the item is P1 pre-launch, and the run must re-check 5 prior needs_validation leads on changed source.",
+    "plan": {
+      "recon": 4,
+      "hunters_wave1": 14,
+      "critics_reserved": 2,
+      "hunters_later_waves": 8,
+      "verifier_reserve": 20
+    },
+    "wave3_reserve_check": "Before wave 3 (52 spent with its hunter, cap 60): 8 left for the wave-3 post-wave critic (1), a final-clean critic (1) and the validation reserve (Phase 3 and Phase 5 for up to 3 candidates). If wave 3 yields more candidates than that, or its critics find more work, the run stops as incomplete on the budget."
+  },
+  "execution_policy": "sandboxed-source-and-local-only",
+  "sandbox_deviations": [
+    "no network or mount namespace (unshare refused in a fleet container)",
+    "the agent GitHub token file is readable by any target process",
+    "writes are not confined to scratch by the OS",
+    "target counted as the owner's own code (volgenic/vault): its build and small probes may run through the volgenic.md wrapper",
+    "no Rust toolchain in the container (no cargo or rustc) and fetching one is not allowed, so no target code was built or run: every check is source-only"
+  ],
+  "companion_files": [
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md",
+    "WEB-PROTOCOL-AND-AUTH.md",
+    "PROTOCOLS-RPC-AND-MESSAGING.md",
+    "DATA-ISOLATION-AND-LIFECYCLE.md",
+    "MEMORY-SAFETY-AND-BINARY.md",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md",
+    "SUPPLY-CHAIN-AND-RELEASE.md"
+  ],
+  "prior_runs": [
+    "docs/security-audit/run-1/coverage-ledger.json",
+    "docs/security-audit/run-1/findings.json"
+  ],
+  "prior_source_ref": "9b36136c24f521883f3bc2d2bbbe9773e76b35a7",
+  "shared_file_owners": {
+    "run-metadata.json": "parent",
+    "architecture.md": "parent",
+    "coverage-ledger.json": "parent",
+    "findings.json": "parent",
+    "REPORT.md": "parent",
+    "FINDINGS-DETAIL.md": "parent",
+    "NEEDS-VALIDATION.md": "parent",
+    "HARDENING.md": "parent"
+  },
+  "run_status": "complete",
+  "phase_times": {
+    "setup_start": "2026-11-30T19:12:09Z",
+    "recon_start": "2026-11-30T19:14:00Z",
+    "hunting_start": "2026-11-30T19:17:59Z",
+    "wave1_end": "2026-11-30T19:27:00Z",
+    "verification_start": "2026-11-30T19:28:00Z",
+    "critic1_end": "2026-11-30T19:32:00Z",
+    "wave2_start": "2026-11-30T19:32:40Z",
+    "phase4_first_write": "2026-11-30T19:33:00Z",
+    "phase5_start": "2026-11-30T19:33:20Z",
+    "wave2_end": "2026-11-30T19:40:50Z",
+    "wave2_verification_and_critic2_start": "2026-11-30T19:41:30Z",
+    "wave2_phase5_start": "2026-11-30T19:43:50Z",
+    "critic2_end": "2026-11-30T19:44:30Z",
+    "final_clean_start": "2026-11-30T19:44:50Z",
+    "final_clean_end": "2026-11-30T19:49:00Z",
+    "wave3_start": "2026-11-30T19:49:40Z",
+    "wave3_end": "2026-11-30T19:54:20Z",
+    "wave3_verification_and_critic4_start": "2026-11-30T19:54:40Z",
+    "critic4_end": "2026-11-30T19:57:40Z",
+    "final_clean2_start": "2026-11-30T19:58:00Z",
+    "final_clean2_end": "2026-11-30T20:02:40Z",
+    "report_start": "2026-11-30T20:02:45Z",
+    "report_end": "2026-11-30T20:03:48Z"
+  },
+  "agents_spent": 56,
+  "prompt_delivery": "Hunter, critic and verifier prompts are assembled by the parent's script from the method files (blocks copied verbatim) into run-2/prompts/<agent-id>.md; each sub-agent is told to read that file whole as its complete instructions.",
+  "result_handling": [
+    "h1-intake-lease: unit reviewed_paths did not equal the union of its checks' paths; the parent did not repair it but returned it to the same hunter to correct its own bookkeeping (no content change), instead of spending a fresh hunter on a bookkeeping slip.",
+    "h1-fill: same bookkeeping slip as h1-intake-lease (unit reviewed_paths not equal to the union of its checks' paths); returned to the same hunter to correct its bookkeeping only, then re-ingested.",
+    "h1-keystore: same bookkeeping slip as h1-intake-lease (unit reviewed_paths not equal to the union of its checks' paths); returned to the same hunter to correct its bookkeeping only, then re-ingested.",
+    "h1-race: same bookkeeping slip as h1-intake-lease (unit reviewed_paths not equal to the union of its checks' paths); returned to the same hunter to correct its bookkeeping only, then re-ingested.",
+    "Phase 3 began for wave-1 candidates while the post-wave critic ran, to save wall time; any wave-2 candidate gets its own verifier. Duplicate root causes were merged before verification (parent/consolidation.json): each merged group went to one verifier with every hunter's candidate as evidence.",
+    "Phase 5 began for the 12 wave-1 records while the wave-2 hunter ran; a wave-2 record gets its own Phase 3 and Phase 5 verifiers.",
+    "v5-auditpartial returned a non-material replacement (validation_plan.local wording: the fragment can't be removed with truncate once it is mid-file). Applied directly as the method allows for non-material corrections.",
+    "Before copying, the volgenic.md secret check matched a dummy placeholder token shaped like a real key prefix in the scrub record's validation_plan.local. It was replaced with DUMMY-TOKEN-0001 (no value, no change in meaning) so the check passes."
+  ],
+  "agent_ids": {
+    "v3": {
+      "v3-addsealed": "af6a5d80fba1e42c9",
+      "v3-namebind": "aae83b7448f142535",
+      "v3-scrub": "a1b7cc9a4c2fa3bf7",
+      "v3-sites": "aff194addccf72c3f",
+      "v3-prune-delete": "a656d6827833e0884",
+      "v3-prune-sort": "a9d06023d3eb592a6",
+      "v3-seal": "a57302cf298d0c4c4",
+      "v3-auditpartial": "ad518e030dbebabc7",
+      "v3-ischange": "abcaefe258fe61b64",
+      "v3-cookie": "adb5aeb4200d5ff0b",
+      "v3-override": "adb4280536204c558",
+      "v3-nfkc": "a1b6e7208c1499166"
+    },
+    "c1-post-wave1": "ac6b2dc1123b6b0f4",
+    "h2-accum": "aa237755758961052",
+    "v5": {
+      "v5-addsealed": "a2f1ccb9173ed31e3",
+      "v5-namebind": "abb14a8a5fb43b6af",
+      "v5-scrub": "a7bf5d99bc7b88dc4",
+      "v5-sites": "afc09fa2f18c3ca0f",
+      "v5-prune-delete": "a176a2d81bd5749fa",
+      "v5-prune-sort": "a10c1dfadd6288042",
+      "v5-seal": "a541fb7b602e1e286",
+      "v5-auditpartial": "af2244ef64c2c127f",
+      "v5-ischange": "aee0f03d30b05bf7d",
+      "v5-cookie": "a5039c70793e0bcfe",
+      "v5-override": "a4d9bfc8f91586e71",
+      "v5-nfkc": "a52c556bf293a3181"
+    },
+    "v3-vaultfull": "a55aa7abc3372f9d7",
+    "v3-auditbig": "a3abe918e9ac4585e",
+    "v3-segments": "a97b2f3fe4ef7a082",
+    "c2-post-wave2": "adf193f40b02e4b0d",
+    "v5-vaultfull": "af4987bf1f0eaa2f1",
+    "v5-auditbig": "a2611622ccbdee61e",
+    "v5-segments": "a85cd7bfa4219020d",
+    "c3-final-clean": "ac337d29b1397c613",
+    "h3-ssrf": "a726313ca853dda90",
+    "v3-ssrf": "a1220a3e4d464f010",
+    "c4-post-wave3": "a96579da616a81ca9",
+    "v5-ssrf": "a7c69c2cfa9b0defd",
+    "c5-final-clean": "a396c90a9a66074ce"
+  },
+  "critics": [
+    {
+      "id": "c1-post-wave1",
+      "kind": "post-wave",
+      "accepted_missing_units": 1,
+      "stop": false,
+      "resolved_prior_leads": 5,
+      "note": "The critic accepted one missing unit (relayed-hub resource accumulation) and did not accept h1-socket's proposed daemon single-instance unit or h1-wallet's set_rule proposal (already unit 15). The single-instance point stays as a hardening note."
+    },
+    {
+      "id": "c2-post-wave2",
+      "kind": "post-wave",
+      "accepted_missing_units": 0,
+      "reassign_ids": 0,
+      "stop": true,
+      "resolved_prior_leads": 5,
+      "note": "Returned its JSON as its reply and wrote no scratch file; the parent saved the reply verbatim to agents/c2-post-wave2/scratch/critic.json."
+    },
+    {
+      "id": "c3-final-clean",
+      "kind": "final-clean",
+      "accepted_missing_units": 1,
+      "stop": false,
+      "resolved_prior_leads": 5,
+      "note": "Found one missing unit (SSRF from the owner machine through a hub-sealed api_key rule host and relayed proxy). Queued as wave 3 per the method; the parent saved the reply verbatim to agents/c3-final-clean/scratch/critic.json."
+    },
+    {
+      "id": "c4-post-wave3",
+      "kind": "post-wave",
+      "accepted_missing_units": 0,
+      "reassign_ids": 0,
+      "stop": true,
+      "resolved_prior_leads": 5
+    },
+    {
+      "id": "c5-final-clean",
+      "kind": "final-clean",
+      "accepted_missing_units": 0,
+      "reassign_ids": 0,
+      "stop": true,
+      "resolved_prior_leads": 5,
+      "note": "Distinct final-clean critic after wave 3; returned no accepted work, so coverage is complete."
+    }
+  ],
+  "agents_spent_breakdown": {
+    "recon": 4,
+    "hunters": 15,
+    "critics": 5,
+    "phase3_verifiers": 16,
+    "phase5_verifiers": 16
+  },
+  "stop_rule": "volgenic.md stop rule 1: a critic accepts no new missing_units. The post-wave-3 critic and the distinct final-clean critic both returned none. 3 of the wave limit of 5 waves were used.",
+  "phase_durations_mmss": {
+    "setup": "01:51 (19:12:09-19:14:00)",
+    "phase1_recon": "03:59 (19:14:00-19:17:59)",
+    "phase2_hunting_and_critics": "44:41 (19:17:59-20:02:40; 3 hunter waves, 5 critics)",
+    "phase3_candidate_verification": "07:45 (three batches: 19:28:00-19:31:00, 19:41:10-19:43:45, 19:54:40-19:56:50; overlapped phase 2)",
+    "phase4_findings_json": "01:00 (written and validated at 19:33, 19:43 and 19:56; interleaved)",
+    "phase5_record_verification": "03:45 (three batches: 19:33:20-19:35:00, 19:43:50-19:45:05, 19:57:00-19:57:50; overlapped phase 2)",
+    "phase6_reports": "01:03 after coverage closed (20:02:45-20:03:48); REPORT.md and the generators were drafted from 19:46 while phase 2 critics ran"
+  }
+}
