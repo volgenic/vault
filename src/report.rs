@@ -579,6 +579,58 @@ pub struct InstallServiceJson {
     pub pid: Option<u32>,
 }
 
+/// `vault install --json`'s check of the program it installs (`release`), and `vault
+/// verify-release --json`'s answer.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct InstallReleaseJson {
+    /// `installed` (the vault already installed checked it, with its own pinned keys and its own
+    /// version as the floor), `this_program` (no installed vault, or one from before this check:
+    /// the new program checked its own release), `same_bytes` (the installed program again) or
+    /// `in_place` (it ran from the installed path): nothing to check for the last two.
+    pub checked_by: &'static str,
+    /// Signed by a pinned release key. False only for `same_bytes`, `in_place`, or a development
+    /// build installing an unsigned program.
+    pub signed: bool,
+    /// The signed release's version and target, and the key's fingerprint (`SHA256:...`).
+    pub version: Option<String>,
+    pub target: Option<String>,
+    pub key: Option<String>,
+    /// The installed vault's version, when it was asked or read.
+    pub installed_version: Option<String>,
+}
+
+/// `vault verify-release --json`.
+#[derive(Serialize, Clone, Debug)]
+pub struct VerifyReleaseJson {
+    pub schema: u32,
+    pub ok: bool,
+    pub error: Option<ErrorJson>,
+    /// The checked program's path.
+    pub program: String,
+    /// This (the checking) program's version: the oldest one it lets in.
+    pub floor: String,
+    pub signed: bool,
+    pub version: Option<String>,
+    pub target: Option<String>,
+    pub key: Option<String>,
+}
+
+impl VerifyReleaseJson {
+    pub fn new(program: String) -> VerifyReleaseJson {
+        VerifyReleaseJson {
+            schema: SCHEMA,
+            ok: false,
+            error: None,
+            program,
+            floor: crate::VERSION.into(),
+            signed: false,
+            version: None,
+            target: None,
+            key: None,
+        }
+    }
+}
+
 /// `vault install --json`.
 #[derive(Serialize, Clone, Debug)]
 pub struct InstallJson {
@@ -588,6 +640,9 @@ pub struct InstallJson {
     pub error: Option<ErrorJson>,
     pub platform: &'static str,
     pub for_restore: bool,
+    /// Which vault program was let in, and who checked it (#9830); null if the install stopped
+    /// before the check.
+    pub release: Option<InstallReleaseJson>,
     pub program: Option<InstallProgramJson>,
     pub vault: Option<InstallVaultJson>,
     /// What sealing (or not) did, in a sentence, when the install touched the key.
@@ -607,6 +662,7 @@ impl InstallJson {
             error: None,
             platform: PLATFORM,
             for_restore,
+            release: None,
             program: None,
             vault: None,
             key_note: None,

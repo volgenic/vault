@@ -1,0 +1,12 @@
+# The vault release keys (work item #9830, open item O2 on the Vault threat model): OpenSSH
+# Ed25519 public keys, one per line. Every vault build pins these, and accepts a new vault
+# program only when its release statement (`vault.release`, beside `vault` in the release
+# archive) carries an SSH signature (`vault.release.sig`, namespace `volgenic-vault-release`)
+# by one of them. The private halves are never on the Volgenic server, in GitHub or in CI; see
+# docs/releasing.md, "The release key".
+#
+# To rotate: add the new key here and release with the old one; once every machine runs that
+# release, sign with the new key, and drop the old line in a later release.
+#
+# No key yet: a release build with none pinned refuses every program, and scripts/release.sh
+# refuses to publish until one is here.

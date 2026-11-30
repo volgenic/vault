@@ -77,6 +77,9 @@ pub enum VaultError {
     NoSuchLogin(String),
     /// `fill`'s frame isn't `https:` on the login's registrable domain (why, never a value).
     SiteMismatch(String),
+    /// `vault install` refused the program: not a signed release for this machine, or older than
+    /// the installed one (why).
+    ReleaseRefused(String),
 }
 
 impl VaultError {
@@ -132,6 +135,7 @@ impl VaultError {
             OverCap(_) => "over_cap",
             NoSuchLogin(_) => "no_such_login",
             SiteMismatch(_) => "site_mismatch",
+            ReleaseRefused(_) => "release_refused",
         }
     }
 }
@@ -221,6 +225,7 @@ impl fmt::Display for VaultError {
             OverCap(why) => write!(f, "not signed: {why}; only the person at the vault's {MACHINE} can raise a wallet's caps"),
             NoSuchLogin(name) => write!(f, "no saved login {name:?}"),
             SiteMismatch(why) => write!(f, "not the login's site, so nothing was filled: {why}"),
+            ReleaseRefused(why) => write!(f, "vault program refused: {why}"),
         }
     }
 }
