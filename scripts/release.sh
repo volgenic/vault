@@ -7,6 +7,13 @@
 #                                      #     release, merging SHA256SUMS (the Mac's turn)
 #   TARGETS="x86_64-unknown-linux-musl" scripts/release.sh   # just some targets
 #
+# Signing (#9830): each archive holds `vault.release` (the version, the target and the program's
+# sha256) and `vault.release.sig`, its SSH signature by the vault release key, which
+# `vault install` checks against the keys the vault pins (src/release-keys.pub). Set
+# VAULT_RELEASE_KEY to the key's file for `ssh-keygen -Y sign -f`: the private key, or its public
+# half when the private one is in an SSH agent (1Password). --publish and --add require it, and
+# the key must be one src/release-keys.pub pins. Signing runs after every build has finished.
+#
 # Targets: x86_64-unknown-linux-musl and aarch64-unknown-linux-musl (static, built with
 # cargo-zigbuild, on Linux or a Mac), and aarch64-apple-darwin (only on a Mac, with plain cargo).
 # Each becomes dist/vault-<version>-<target>.tar.gz holding `vault`, README.md and LICENSE, and
@@ -26,6 +33,15 @@ esac
 VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 [ -n "$VERSION" ] || { echo "can't read the version from Cargo.toml" >&2; exit 1; }
 TAG="v$VERSION"
+NAMESPACE="volgenic-vault-release"
+PINNED="src/release-keys.pub"
+KEY="${VAULT_RELEASE_KEY:-}"
+pinned_keys() { grep -E '^ssh-ed25519 ' "$PINNED" || true; }
+if [ "$MODE" != "build" ]; then
+  [ -n "$(pinned_keys)" ] || { echo "$PINNED pins no release key, so no vault would install this release" >&2; exit 1; }
+  [ -n "$KEY" ] || { echo "set VAULT_RELEASE_KEY to the vault release key's file (see docs/releasing.md)" >&2; exit 1; }
+fi
+[ -z "$KEY" ] || [ -f "$KEY" ] || { echo "VAULT_RELEASE_KEY: no file $KEY" >&2; exit 1; }
 
 # A release is built from a clean, committed tree, so `vault --version` names its real commit.
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -44,9 +60,14 @@ sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
+# An official release: it installs, and lets in, only a signed vault program (build.rs).
+export VAULT_OFFICIAL_RELEASE=1
+
 DIST="dist"
 mkdir -p "$DIST"
 BUILT=()
+STAGES=()
+NAMES=()
 for target in $TARGETS; do
   echo "== $target"
   rustup target add "$target" >/dev/null
@@ -70,6 +91,39 @@ for target in $TARGETS; do
   mkdir "$stage/$name"
   cp "$bin" "$stage/$name/vault"
   cp README.md LICENSE "$stage/$name/"
+  # The release statement `vault install` checks (src/release.rs, Statement::render).
+  printf 'volgenic-vault-release 1\nversion %s\ntarget %s\nsha256 %s\n' \
+    "$VERSION" "$target" "$(sha256 "$stage/$name/vault" | cut -d' ' -f1)" > "$stage/$name/vault.release"
+  STAGES+=("$stage")
+  NAMES+=("$name")
+  file "$bin" || true
+done
+
+# Sign every statement, now that no more of the tree's code (build scripts) runs, and check each
+# signature against the pinned keys, as `vault install` will.
+if [ -n "$KEY" ]; then
+  allowed="$(mktemp)"
+  pinned_keys | sed "s/^/vault-release namespaces=\"$NAMESPACE\" /" > "$allowed"
+  for i in "${!NAMES[@]}"; do
+    statement="${STAGES[$i]}/${NAMES[$i]}/vault.release"
+    echo "== signing ${NAMES[$i]}/vault.release:"
+    cat "$statement"
+    rm -f "$statement.sig"
+    ssh-keygen -Y sign -q -f "$KEY" -n "$NAMESPACE" "$statement"
+    ssh-keygen -Y verify -f "$allowed" -I vault-release -n "$NAMESPACE" -s "$statement.sig" < "$statement" || {
+      echo "the signature isn't by a key $PINNED pins: no vault would install it" >&2
+      rm -f "$allowed"
+      exit 1
+    }
+  done
+  rm -f "$allowed"
+else
+  echo "== VAULT_RELEASE_KEY unset: the archives are UNSIGNED, and no official vault release installs them"
+fi
+
+for i in "${!NAMES[@]}"; do
+  stage="${STAGES[$i]}"
+  name="${NAMES[$i]}"
   if tar --version 2>/dev/null | grep -q 'GNU tar'; then
     # Owner 0 in the archive, so it names no local account.
     tar -C "$stage" -czf "$DIST/$name.tar.gz" --owner=0 --group=0 "$name"
@@ -80,7 +134,6 @@ for target in $TARGETS; do
   fi
   rm -rf "${stage:?}"
   BUILT+=("$name.tar.gz")
-  file "$bin" || true
 done
 
 # SHA256SUMS lists every archive in dist/ for this version (the Mac's run adds its own line to
@@ -97,7 +150,7 @@ case "$MODE" in
   publish)
     notes="Volgenic vault $VERSION, commit $COMMIT.
 
-Download the archive for your machine, check it against SHA256SUMS, unpack it and run \`./vault install\` (add \`--json\` for a program). Linux builds are static (musl) and need no Rust toolchain or OpenSSL. See docs/releasing.md."
+Download the archive for your machine, check it against SHA256SUMS, unpack it and run \`./vault install\` (add \`--json\` for a program). Each archive holds \`vault.release\` and its signature \`vault.release.sig\` by the vault release key, which \`vault install\` checks. Linux builds are static (musl) and need no Rust toolchain or OpenSSL. See docs/releasing.md."
     gh release create "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" --title "vault $VERSION" \
       --notes "$notes" "${BUILT[@]/#/$DIST/}" "$DIST/SHA256SUMS"
     gh release view "$TAG" --repo "$REPO" --json url --jq .url

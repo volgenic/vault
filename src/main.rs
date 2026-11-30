@@ -40,6 +40,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check whether this vault would let PROGRAM replace it: a release signed by a key this
+    /// vault pins, for this machine, not older than this vault. `vault install` asks it of the
+    /// installed vault. Exits 1 when refused.
+    VerifyRelease {
+        /// The new `vault` program, with its `vault.release` and `vault.release.sig` beside it.
+        program: PathBuf,
+        /// Print one JSON object for a program instead of prose.
+        #[arg(long)]
+        json: bool,
+    },
     /// Install the agent in your login that copies backups to the mirror folder (no sudo).
     InstallMirror {
         #[arg(long)]
@@ -246,6 +256,7 @@ fn main() -> ExitCode {
     let paths = Paths::current();
     let result = match cli.command {
         Command::Install { for_restore, json } => install::install(for_restore, json),
+        Command::VerifyRelease { program, json } => install::verify_release(&program, json),
         Command::InstallMirror { yes } => install::install_mirror(yes),
         Command::ConfirmKit => confirm_kit(&paths),
         Command::Add { name, kind, site, host, port, methods, path, header, query, username, app, leasable, yes } => {

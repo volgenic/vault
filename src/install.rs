@@ -24,7 +24,11 @@ use std::time::Duration;
 use crate::client;
 use crate::error::VaultError;
 use crate::keyprotect;
-use crate::report::{self, BootJson, ErrorJson, InstallJson, InstallProgramJson, InstallServiceJson, InstallVaultJson};
+use crate::release::{self, Policy, Verdict};
+use crate::report::{
+    self, BootJson, ErrorJson, InstallJson, InstallProgramJson, InstallReleaseJson, InstallServiceJson, InstallVaultJson,
+    VerifyReleaseJson,
+};
 use crate::store::{self, OwnerPaths, Paths};
 use crate::vault;
 
@@ -97,6 +101,169 @@ fn install_program(paths: &Paths, exe: &Path) -> Result<&'static str, VaultError
     Ok(action)
 }
 
+/// How long the installed program may take to answer `--version` or `verify-release`.
+const ASK_INSTALLED_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// This program's own rules for a release: the keys it pins, its target, and whether it is an
+/// official release (which never lets in an unsigned program).
+fn own_policy<'a>(keys: &'a [release::PinnedKey], floor: Option<&'a str>) -> Policy<'a> {
+    Policy { keys, floor, target: crate::TARGET, allow_unsigned: !crate::OFFICIAL_RELEASE }
+}
+
+fn release_json(checked_by: &'static str, verdict: Verdict, installed_version: Option<String>) -> InstallReleaseJson {
+    match verdict {
+        Verdict::Signed { version, target, key } => InstallReleaseJson {
+            checked_by,
+            signed: true,
+            version: Some(version),
+            target: Some(target),
+            key: Some(key),
+            installed_version,
+        },
+        Verdict::UnsignedOwnBuild => InstallReleaseJson { checked_by, installed_version, ..Default::default() },
+    }
+}
+
+/// The line `vault install` prints about the check.
+fn release_words(r: &InstallReleaseJson) -> String {
+    let who = match r.checked_by {
+        "installed" => format!("checked by the installed vault {}", r.installed_version.as_deref().unwrap_or("")),
+        "same_bytes" => return "the installed program again (nothing new to check)".into(),
+        "in_place" => return "running from the installed path (nothing new to check)".into(),
+        _ => "checked by this program (no installed vault that checks releases)".into(),
+    };
+    match (&r.version, &r.key) {
+        (Some(version), Some(key)) => format!("{version} signed by release key {key}, {who}"),
+        _ => format!("UNSIGNED build of your own, {who}; an official release never installs one"),
+    }
+}
+
+/// Whether the program at `exe` may replace what is installed (#9830, threat model O2): a
+/// release signed by a pinned key, for this machine, not older than the installed vault. The
+/// installed vault is asked first (`verify-release`, with its own keys and version); one from
+/// before that command, or one that can't run, leaves the check to this program, with the
+/// installed version (from `--version`) as the floor.
+fn check_release(paths: &Paths, exe: &Path) -> Result<InstallReleaseJson, VaultError> {
+    if exe == paths.program {
+        return Ok(InstallReleaseJson { checked_by: "in_place", ..Default::default() });
+    }
+    let installed = fs::read(&paths.program).ok();
+    if installed.is_some() && fs::read(exe).is_ok_and(|new| Some(new) == installed) {
+        return Ok(InstallReleaseJson { checked_by: "same_bytes", ..Default::default() });
+    }
+    let mut floor = None;
+    if installed.is_some() {
+        match ask_installed(&paths.program, &["verify-release", &exe.display().to_string(), "--json"]) {
+            Some(text) => {
+                if let Some(answer) = serde_json::from_str::<serde_json::Value>(&text).ok().filter(|v| v["ok"].is_boolean()) {
+                    let field = |name: &str| answer[name].as_str().map(str::to_string);
+                    if answer["ok"] != true {
+                        let why = answer["error"]["message"].as_str().unwrap_or("no reason given");
+                        let why = why.strip_prefix("vault program refused: ").unwrap_or(why);
+                        let floor = answer["floor"].as_str().unwrap_or("");
+                        return Err(VaultError::ReleaseRefused(format!("the installed vault {floor} refused it: {why}")));
+                    }
+                    let verdict = if answer["signed"] == true {
+                        Verdict::Signed {
+                            version: field("version").unwrap_or_default(),
+                            target: field("target").unwrap_or_default(),
+                            key: field("key").unwrap_or_default(),
+                        }
+                    } else {
+                        Verdict::UnsignedOwnBuild
+                    };
+                    return Ok(release_json("installed", verdict, field("floor")));
+                }
+                // It ran but doesn't know `verify-release`: a vault from before this check.
+                floor = installed_version(&paths.program);
+            }
+            None => floor = installed_version(&paths.program),
+        }
+    }
+    let keys = release::pinned_keys().map_err(VaultError::ReleaseRefused)?;
+    let verdict = release::verify_program(exe, &own_policy(&keys, floor.as_deref())).map_err(VaultError::ReleaseRefused)?;
+    Ok(release_json("this_program", verdict, floor))
+}
+
+/// The installed program's version, from `--version` (`vault 0.7.0 (commit ..., target)`), or
+/// None when it can't run or says something else: then there is no floor, so a broken install
+/// can always be replaced.
+fn installed_version(program: &Path) -> Option<String> {
+    let text = ask_installed(program, &["--version"])?;
+    let version = text.trim().strip_prefix("vault ")?.split_whitespace().next()?.to_string();
+    release::parse_version(&version).map(|_| version)
+}
+
+/// Runs the installed program with `args`, no input, for at most `ASK_INSTALLED_TIMEOUT`: what it
+/// printed on standard output, or None when it couldn't start, failed without printing, or hung.
+fn ask_installed(program: &Path, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child =
+        Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.by_ref().take(1 << 20).read_to_end(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + ASK_INSTALLED_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let text = String::from_utf8(reader.join().ok()?).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// `vault verify-release PROGRAM`: whether this (installed) vault lets PROGRAM replace it, by
+/// its own pinned keys and with its own version as the floor. `vault install` asks this of the
+/// installed vault; a host can ask it before running a new program at all. With `json`, one
+/// `report::VerifyReleaseJson` object, errors included. Exits 1 when refused.
+pub fn verify_release(program: &Path, json: bool) -> Result<(), VaultError> {
+    let mut out = VerifyReleaseJson::new(program.display().to_string());
+    let result = release::pinned_keys().and_then(|keys| {
+        let policy = own_policy(&keys, Some(crate::VERSION));
+        release::verify_program(program, &policy)
+    });
+    let result = match result {
+        Ok(verdict) => {
+            if let Verdict::Signed { version, target, key } = verdict {
+                out.signed = true;
+                out.version = Some(version);
+                out.target = Some(target);
+                out.key = Some(key);
+            }
+            Ok(())
+        }
+        Err(why) => Err(VaultError::ReleaseRefused(why)),
+    };
+    out.ok = result.is_ok();
+    out.error = result.as_ref().err().map(ErrorJson::from);
+    if json {
+        let text = serde_json::to_string_pretty(&out).map_err(|_| VaultError::Io("JSON encoding".into()))?;
+        println!("{text}");
+    } else if result.is_ok() {
+        match (&out.version, &out.key) {
+            (Some(version), Some(key)) => println!(
+                "OK: {} is vault {version} for {}, signed by release key {key}, not older than this vault ({})",
+                program.display(),
+                out.target.as_deref().unwrap_or(""),
+                crate::VERSION
+            ),
+            _ => println!("OK, UNSIGNED: {} has no release statement; only a build of your own lets that in", program.display()),
+        }
+    }
+    result
+}
+
 /// Prints a line of the install's prose, unless the result is to be JSON.
 macro_rules! say {
     ($json:expr, $($arg:tt)*) => {
@@ -148,9 +315,14 @@ fn install_steps(for_restore: bool, json: bool, out: &mut InstallJson) -> Result
         fs::create_dir_all(dir)?;
     }
 
+    // Check what is about to be installed before anything is stopped or replaced (#9830).
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let checked = check_release(&paths, &exe)?;
+    say!(json, "release:  {}", release_words(&checked));
+    out.release = Some(checked);
+
     // Stop a running daemon before replacing the program.
     service::stop(uid);
-    let exe = std::env::current_exe()?.canonicalize()?;
     let action = install_program(&paths, &exe)?;
     out.program = Some(InstallProgramJson {
         action,
