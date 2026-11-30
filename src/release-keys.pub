@@ -8,5 +8,9 @@
 # To rotate: add the new key here and release with the old one; once every machine runs that
 # release, sign with the new key, and drop the old line in a later release.
 #
-# No key yet: a release build with none pinned refuses every program, and scripts/release.sh
-# refuses to publish until one is here.
+# A release build with no key pinned refuses every program, and scripts/release.sh refuses to
+# publish without one.
+#
+# The vault release key, pinned 2026-11-30 (work item #9830): a password-protected key file on the
+# owner's Mac.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII+tNhSV/gUfh3eLclDXcb54IKIjsxqeeogHmSqqA2uM volgenic-vault-release
