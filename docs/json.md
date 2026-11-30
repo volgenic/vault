@@ -73,6 +73,7 @@ A list of `{code, severity, sentence, how}`, errors first:
     "pid": 21052,
     "version": "0.2.0",                // the daemon's build
     "format": 9,                       // the vault-file format it writes
+    "features": ["rule_limits"],       // what it can do that an older daemon can't (#9841); null when it didn't answer
     "socket": "/home/node/.local/share/volgenic/socket/vault.sock",
     "service_file": "/home/node/.config/systemd/user/volgenic-vault.service",
     "service_file_present": true,
@@ -130,7 +131,8 @@ A list of `{code, severity, sentence, how}`, errors first:
       { "op": "totp", "last_hour": 0, "cap": 120, "secrets_last_hour": 0, "secrets_cap": 30 },
       { "op": "delete", "last_hour": 1, "cap": 60, "last_at": "2026-11-30T20:58:41Z" },
       { "op": "rename", "last_hour": 0, "cap": 60 },
-      { "op": "add_sealed", "last_hour": 0, "cap": 2000 }
+      { "op": "add_sealed", "last_hour": 0, "cap": 2000 },
+      { "op": "narrow_rule", "last_hour": 0, "cap": 60 }
     ],
     "refusals": [                      // the last 7 days', newest first, at most 20; never a secret's name
       { "at": "2026-11-30T20:12:00Z", "op": "totp", "why": "Volgenic's server may reach at most 30 different secrets an hour with totp on this vault, ..." }

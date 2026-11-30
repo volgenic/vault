@@ -19,7 +19,8 @@
 //! `add_sealed` is capped high because a password import from the person's browser arrives as
 //! one relayed `add_sealed` per login when the vault is on another machine.
 //!
-//! Two more limits hold relayed changes only (`vault`): relayed adds and renames may fill the
+//! Two more limits hold relayed changes only (`vault`): relayed adds, renames and rule narrowings
+//! (`narrow_rule`) may fill the
 //! vault to `RELAYED_FILL_LIMIT`, so the person's own changes (payments, wallets, adds) always
 //! have room, and a relayed delete or replace first keeps the backup that still holds the value
 //! (`backup::Holds`), so nothing relayed can flush a secret out of every backup.
@@ -62,6 +63,8 @@ pub enum Op {
     Delete,
     Rename,
     AddSealed,
+    /// `narrow_rule` (#9841): it only takes authority away, but it changes the vault.
+    NarrowRule,
 }
 
 /// An operation's caps over `WINDOW_SECS`.
@@ -74,7 +77,7 @@ pub struct Cap {
 }
 
 impl Op {
-    pub const ALL: [Op; 5] = [Op::Lease, Op::Totp, Op::Delete, Op::Rename, Op::AddSealed];
+    pub const ALL: [Op; 6] = [Op::Lease, Op::Totp, Op::Delete, Op::Rename, Op::AddSealed, Op::NarrowRule];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -83,6 +86,7 @@ impl Op {
             Op::Delete => "delete",
             Op::Rename => "rename",
             Op::AddSealed => "add_sealed",
+            Op::NarrowRule => "narrow_rule",
         }
     }
 
@@ -92,6 +96,7 @@ impl Op {
     /// - `totp`: one per sign-in an agent makes, a few sites an hour, some asked twice.
     /// - `delete`, `rename`: the person tidying the vault in Volgenic, and sign-outs.
     /// - `add_sealed`: one per login of a password import (hundreds), or a sign-in.
+    /// - `narrow_rule`: once per API key, when Volgenic seals limits into older keys.
     pub fn cap(self) -> Cap {
         match self {
             Op::Lease => Cap { requests: 120, secrets: Some(100) },
@@ -99,6 +104,7 @@ impl Op {
             Op::Delete => Cap { requests: 60, secrets: None },
             Op::Rename => Cap { requests: 60, secrets: None },
             Op::AddSealed => Cap { requests: 2000, secrets: None },
+            Op::NarrowRule => Cap { requests: 60, secrets: None },
         }
     }
 }

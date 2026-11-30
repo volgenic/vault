@@ -406,7 +406,7 @@ fn add(
                 (None, None) => Some("Authorization: Bearer {key}".to_string()),
                 _ => header,
             };
-            Some(RuleInput { host, port, methods, path, header, query })
+            Some(RuleInput { host, port, methods, path, header, query, ..RuleInput::default() })
         }
         _ if header.is_some() || query.is_some() => {
             return Err(VaultError::InvalidRule("--header and --query are for --kind api-key only".into()));

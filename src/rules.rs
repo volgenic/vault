@@ -1,12 +1,15 @@
 //! Proxy rules and the checks on every proxied request (R7 to R9). Pure functions, no I/O.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::VaultError;
 
-/// The rule saved with an API key. Its host, port, methods and path can't be edited; delete the
-/// key and add it again (R7). Where the key goes (its header, or its query parameter) can be
-/// changed with the recovery key (`vault rule`, #8940).
+/// The rule saved with an API key. Its host and port can't be edited; delete the key and add it
+/// again (R7). Where the key goes (its header, or its query parameter) can be changed with the
+/// recovery key (`vault rule`, #8940). Its methods, path and limits can only be narrowed, with
+/// no recovery key (`narrow_rule`, `check_narrower`, #9841).
 ///
 /// The key goes into one header (`header_name`, between `header_prefix` and `header_suffix`) or,
 /// when `query_param` is set, into one query parameter (the header fields are then empty).
@@ -29,7 +32,37 @@ pub struct ProxyRule {
     /// use it (and format 10 stops it reading the vault at all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_param: Option<String>,
+    /// Rule limits (#9841): when set, a request's path must be at or under one of these, on
+    /// whole segments, compared ASCII case-insensitively on the path as decoded once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_paths: Vec<String>,
+    /// A request whose path is at or under any of these is refused. Deny wins over allow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_paths: Vec<String>,
+    /// Query parameters a request must carry exactly once, each with one of the listed values
+    /// (names and values compared ASCII case-insensitively), e.g. Namecheap's `Command`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_values: BTreeMap<String, Vec<String>>,
 }
+
+/// A rule's limits as typed (#9841), checked by `parse_rule`.
+#[derive(Clone, Copy, Debug)]
+pub struct LimitsInput<'a> {
+    pub allow_paths: &'a [String],
+    pub deny_paths: &'a [String],
+    pub query_values: &'a BTreeMap<String, Vec<String>>,
+}
+
+/// At most this many paths in `allow_paths`, and in `deny_paths`.
+pub const MAX_LIMIT_PATHS: usize = 64;
+/// The longest path in either list, in bytes.
+pub const MAX_LIMIT_PATH_LEN: usize = 200;
+/// At most this many names in `query_values`.
+pub const MAX_QUERY_NAMES: usize = 8;
+/// At most this many values for one name.
+pub const MAX_QUERY_VALUES: usize = 64;
+/// The longest value, in bytes.
+pub const MAX_QUERY_VALUE_LEN: usize = 128;
 
 /// Where a rule puts the key, as typed: a header and its format (`Authorization: Bearer {key}`),
 /// or a query parameter's name (`ApiKey`).
@@ -64,14 +97,30 @@ impl ProxyRule {
     /// key in header `authorization: Bearer {key}``.
     pub fn describe(&self) -> String {
         let port = if self.port == 443 { String::new() } else { format!(":{}", self.port) };
-        format!(
+        let mut text = format!(
             "{} https://{}{}{}  (and below), {}",
             self.methods.join(","),
             self.host,
             port,
             self.path_prefix,
             self.describe_placement()
-        )
+        );
+        if !self.allow_paths.is_empty() {
+            text.push_str(&format!(", only under {}", self.allow_paths.join(" ")));
+        }
+        if !self.deny_paths.is_empty() {
+            text.push_str(&format!(", never under {}", self.deny_paths.join(" ")));
+        }
+        for (name, values) in &self.query_values {
+            text.push_str(&format!(", query {name} one of {}", values.join(" ")));
+        }
+        text
+    }
+
+    /// Whether the rule has any of the limits of #9841: `allow_paths`, `deny_paths`,
+    /// `query_values`.
+    pub fn has_limits(&self) -> bool {
+        !self.allow_paths.is_empty() || !self.deny_paths.is_empty() || !self.query_values.is_empty()
     }
 
     /// Where the key goes, as a person reads it: `key in header `x: {key}`` or `key in query
@@ -154,6 +203,7 @@ pub fn parse_rule(
     methods: &[String],
     path_prefix: &str,
     key: KeySpec<'_>,
+    limits: LimitsInput<'_>,
 ) -> Result<ProxyRule, VaultError> {
     let host = validate_host(host)?;
     let port = port.unwrap_or(443);
@@ -187,6 +237,9 @@ pub fn parse_rule(
     let path_prefix = if path_prefix.len() > 1 { path_prefix.trim_end_matches('/') } else { path_prefix };
 
     let placement = parse_placement(key)?;
+    let allow_paths = parse_limit_paths("allow_paths", limits.allow_paths, path_prefix)?;
+    let deny_paths = parse_limit_paths("deny_paths", limits.deny_paths, path_prefix)?;
+    let query_values = parse_query_values(limits.query_values, placement.query_param.as_deref())?;
     Ok(ProxyRule {
         host,
         port,
@@ -196,7 +249,85 @@ pub fn parse_rule(
         header_prefix: placement.header_prefix,
         header_suffix: placement.header_suffix,
         query_param: placement.query_param,
+        allow_paths,
+        deny_paths,
+        query_values,
     })
+}
+
+/// Checks `allow_paths` or `deny_paths` (#9841): at most `MAX_LIMIT_PATHS` plain, clean absolute
+/// paths (no `%` escapes, no query), each at most `MAX_LIMIT_PATH_LEN` bytes and at or under the
+/// rule's path prefix on whole segments. A trailing `/` is dropped; repeats (ignoring case) are
+/// kept once, in the order given.
+fn parse_limit_paths(field: &str, paths: &[String], path_prefix: &str) -> Result<Vec<String>, VaultError> {
+    if paths.len() > MAX_LIMIT_PATHS {
+        return Err(VaultError::InvalidRule(format!("{field}: at most {MAX_LIMIT_PATHS} paths")));
+    }
+    let mut checked: Vec<String> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bad = |why: &str| Err(VaultError::InvalidRule(format!("{field}: {path:?} {why}")));
+        if path.len() > MAX_LIMIT_PATH_LEN {
+            return bad(&format!("is over {MAX_LIMIT_PATH_LEN} bytes"));
+        }
+        if path.contains('?') || path.contains('%') || check_path(path).is_err() {
+            return bad("isn't a clean absolute path like /v1/emails (no query, no % escapes)");
+        }
+        let path = if path.len() > 1 { path.trim_end_matches('/') } else { path.as_str() };
+        if path != path_prefix && !path_within(path_prefix, path) {
+            return bad(&format!("isn't at or under the rule's path {path_prefix}"));
+        }
+        if !checked.iter().any(|seen| seen.eq_ignore_ascii_case(path)) {
+            checked.push(path.to_string());
+        }
+    }
+    Ok(checked)
+}
+
+/// Checks `query_values` (#9841): at most `MAX_QUERY_NAMES` names, each a query parameter name
+/// as `validate_query_param` takes it, none the same as another or as the key's own parameter
+/// once normalized (`normalized_param_name`); each with 1 to `MAX_QUERY_VALUES` values of 1 to
+/// `MAX_QUERY_VALUE_LEN` bytes of printable ASCII without `% + & ; = # ?`, so one decoding is
+/// what any server sees. Repeated values (ignoring case) are kept once.
+fn parse_query_values(
+    query_values: &BTreeMap<String, Vec<String>>,
+    key_param: Option<&str>,
+) -> Result<BTreeMap<String, Vec<String>>, VaultError> {
+    if query_values.len() > MAX_QUERY_NAMES {
+        return Err(VaultError::InvalidRule(format!("query_values: at most {MAX_QUERY_NAMES} names")));
+    }
+    let key_normalized = key_param.map(normalized_param_name);
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut checked = BTreeMap::new();
+    for (name, values) in query_values {
+        let name = validate_query_param(name)?;
+        let normalized = normalized_param_name(&name);
+        if key_normalized.as_deref() == Some(normalized.as_str()) {
+            return Err(VaultError::InvalidRule(format!("query_values: {name:?} is the key's own parameter")));
+        }
+        if seen_names.contains(&normalized) {
+            return Err(VaultError::InvalidRule(format!("query_values: {name:?} is named twice (in some spelling)")));
+        }
+        seen_names.push(normalized);
+        if values.is_empty() || values.len() > MAX_QUERY_VALUES {
+            return Err(VaultError::InvalidRule(format!("query_values: {name:?} needs 1 to {MAX_QUERY_VALUES} values")));
+        }
+        let mut kept: Vec<String> = Vec::with_capacity(values.len());
+        for value in values {
+            let ok = !value.is_empty()
+                && value.len() <= MAX_QUERY_VALUE_LEN
+                && value.bytes().all(|b| b.is_ascii_graphic() && !b"%+&;=#?".contains(&b));
+            if !ok {
+                return Err(VaultError::InvalidRule(format!(
+                    "query_values: a value of {name:?} must be 1 to {MAX_QUERY_VALUE_LEN} printable ASCII characters without spaces or % + & ; = # ?"
+                )));
+            }
+            if !kept.iter().any(|seen| seen.eq_ignore_ascii_case(value)) {
+                kept.push(value.clone());
+            }
+        }
+        checked.insert(name, kept);
+    }
+    Ok(checked)
 }
 
 /// Checks where a rule puts the key: one header and its format, or one query parameter.
@@ -502,6 +633,158 @@ pub fn check_against_rule(rule: &ProxyRule, method: &str, path: &str) -> Result<
             "path {path} isn't under {}",
             rule.path_prefix
         )));
+    }
+    Ok(())
+}
+
+/// Whether `path` is at or under `limit`, on whole segments, both already lower-case.
+fn under(limit: &str, path: &str) -> bool {
+    limit == "/" || path == limit || path.strip_prefix(limit).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Checks a request against its rule's limits (#9841), after `check_path_and_query`,
+/// `check_against_rule` and `check_key_param`: `path` is the checked path (no query) and
+/// `query` the caller's query (without the key). Refusals are `rule_mismatch` and name the
+/// limit, never a value the caller sent beyond the path.
+///
+/// - Paths compare on the path decoded once (the vault has refused `%25`, encoded slashes and
+///   dots, and escapes that aren't UTF-8), ASCII case-insensitively, so `/API-KEYS` and
+///   `/%61pi-keys` are `/api-keys`. With `deny_paths`, a path that, once decoded, has anything
+///   but printable ASCII (a space, a tab, a control byte, non-ASCII) or a segment ending in `.`
+///   is refused, since a server that folds Unicode, trims whitespace or strips trailing dots
+///   could read it as a denied one.
+/// - Each `query_values` name must be in the query exactly once, in any spelling or encoding
+///   (`normalized_param_name`), spelled as the rule has it (case aside), with a value that,
+///   decoded once (`+` as a space), is one of the listed ones. A body that names it, read as
+///   form fields whatever its content type, and a multipart body, are refused.
+pub fn check_limits(
+    rule: &ProxyRule,
+    path: &str,
+    query: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), VaultError> {
+    if !rule.has_limits() {
+        return Ok(());
+    }
+    let mismatch = |why: String| Err(VaultError::RuleMismatch(why));
+    let decoded = String::from_utf8_lossy(&percent_decode(path)).to_ascii_lowercase();
+    if !rule.deny_paths.is_empty() {
+        // A server may fold Unicode, trim whitespace or control bytes, or strip a trailing dot
+        // before it routes, and read the path as a denied one (#9841 review: `/api-keys%20`).
+        if !decoded.bytes().all(|b| b.is_ascii_graphic()) {
+            return mismatch(format!(
+                "path {path} has a space, a control character or non-ASCII once decoded, which this key's rule refuses"
+            ));
+        }
+        if decoded.split('/').any(|segment| segment.ends_with('.')) {
+            return mismatch(format!("path {path} has a segment ending in a dot, which this key's rule refuses"));
+        }
+    }
+    if let Some(denied) = rule.deny_paths.iter().find(|deny| under(&deny.to_ascii_lowercase(), &decoded)) {
+        return mismatch(format!("path {path} is under {denied}, which this key's rule refuses"));
+    }
+    if !rule.allow_paths.is_empty() && !rule.allow_paths.iter().any(|allow| under(&allow.to_ascii_lowercase(), &decoded)) {
+        return mismatch(format!("path {path} isn't under any of the paths this key's rule allows"));
+    }
+    if rule.query_values.is_empty() {
+        return Ok(());
+    }
+    let multipart = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type") && value.trim_start().to_ascii_lowercase().starts_with("multipart/")
+    });
+    if multipart {
+        return mismatch("a multipart body isn't allowed with this key's rule; send form fields url-encoded".into());
+    }
+    let form = String::from_utf8_lossy(body);
+    for (name, values) in &rule.query_values {
+        let normalized = normalized_param_name(name);
+        let refused = [normalized.as_str()];
+        if first_named(&form, &refused).is_some() {
+            return mismatch(format!("the body, read as form fields, names {name}; send it in the query"));
+        }
+        let found: Vec<(&str, &str)> = query
+            .unwrap_or("")
+            .split(['&', ';'])
+            .filter(|param| !param.is_empty())
+            .map(|param| param.split_once('=').unwrap_or((param, "")))
+            .filter(|(given, _)| normalized_param_name(given) == normalized)
+            .collect();
+        let [(given, raw)] = found.as_slice() else {
+            return mismatch(format!("the query must name {name} exactly once, with one of the values this key's rule allows"));
+        };
+        if !given.eq_ignore_ascii_case(name) {
+            return mismatch(format!("spell the query parameter {name} as {name}, with no escapes"));
+        }
+        let value = String::from_utf8_lossy(&percent_decode(&raw.replace('+', " "))).into_owned();
+        if !values.iter().any(|allowed| allowed.eq_ignore_ascii_case(&value)) {
+            return mismatch(format!("the query's {name} isn't one of the values this key's rule allows"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `new` lies inside `stored` (#9841, `narrow_rule`): it can only take authority away.
+/// Same host, port and key placement; methods a subset; path prefix at or under the stored one;
+/// every request `new`'s path limits let through, the stored ones let through too; every stored
+/// `query_values` name kept with a subset of its values. Refuses with `not_narrower`, saying why.
+pub fn check_narrower(stored: &ProxyRule, new: &ProxyRule) -> Result<(), VaultError> {
+    let wider = |why: String| Err(VaultError::NotNarrower(why));
+    if new.host != stored.host || new.port != stored.port {
+        return wider("the host and port must stay the same".into());
+    }
+    if new.placement() != stored.placement() {
+        return wider(format!("the key must go where it goes now ({})", stored.describe_placement()));
+    }
+    if let Some(method) = new.methods.iter().find(|method| !stored.methods.contains(method)) {
+        return wider(format!("method {method} isn't allowed now"));
+    }
+    // A prefix ending in `:` covers one more name in its segment (`path_within`); a longer one
+    // without the colon would reach below it, so such a prefix stays as it is.
+    let prefix_inside = if stored.path_prefix.ends_with(':') {
+        new.path_prefix == stored.path_prefix
+    } else {
+        new.path_prefix == stored.path_prefix || path_within(&stored.path_prefix, &new.path_prefix)
+    };
+    if !prefix_inside {
+        return wider(format!("the path {} isn't at or under {}", new.path_prefix, stored.path_prefix));
+    }
+    let lower = |paths: &[String]| paths.iter().map(|path| path.to_ascii_lowercase()).collect::<Vec<_>>();
+    let (stored_allow, new_allow) = (lower(&stored.allow_paths), lower(&new.allow_paths));
+    if !stored_allow.is_empty() {
+        if new_allow.is_empty() {
+            return wider("the rule allows only some paths now; keep allow_paths".into());
+        }
+        if let Some(path) = new_allow.iter().find(|path| !stored_allow.iter().any(|allow| under(allow, path))) {
+            return wider(format!("allow_paths: {path} isn't under a path the rule allows now"));
+        }
+    }
+    // A stored deny entry still holds when every path under it that the new prefix reaches is
+    // denied: the entry itself (when it is under the prefix), or the whole prefix (when the
+    // prefix is under it), is under a new deny entry. One apart from the prefix needs nothing.
+    let new_deny = lower(&new.deny_paths);
+    let new_prefix = new.path_prefix.to_ascii_lowercase();
+    for denied in lower(&stored.deny_paths) {
+        let reached = if path_within(&new_prefix, &denied) {
+            Some(denied.as_str())
+        } else if under(&denied, &new_prefix) {
+            Some(new_prefix.as_str())
+        } else {
+            None
+        };
+        if let Some(reached) = reached {
+            if !new_deny.iter().any(|deny| under(deny, reached)) {
+                return wider(format!("deny_paths: {denied} must stay denied"));
+            }
+        }
+    }
+    for (name, values) in &stored.query_values {
+        let Some((_, kept)) = new.query_values.iter().find(|(given, _)| given.eq_ignore_ascii_case(name)) else {
+            return wider(format!("query_values: keep {name}"));
+        };
+        if let Some(value) = kept.iter().find(|value| !values.iter().any(|allowed| allowed.eq_ignore_ascii_case(value))) {
+            return wider(format!("query_values: {value:?} isn't a value {name} may have now"));
+        }
     }
     Ok(())
 }

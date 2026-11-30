@@ -128,6 +128,10 @@ pub struct SecretSummary {
     /// may go, and whether in a header or a query parameter. Never the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// An API key only: whether its rule has any limits (`allow_paths`, `deny_paths`,
+    /// `query_values`, #9841). Volgenic's server narrows only a key without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited: Option<bool>,
 }
 
 /// What a listing shows of a wallet.
@@ -228,6 +232,7 @@ impl Record {
             app: self.app.clone(),
             leasable: if self.kind == Kind::AppSecret { Some(self.leasable == Some(true)) } else { None },
             rule: self.rule.as_ref().map(ProxyRule::describe),
+            limited: (self.kind == Kind::ApiKey).then(|| self.rule.as_ref().is_some_and(ProxyRule::has_limits)),
             wallet: self.wallet.as_ref().map(|info| {
                 let now = crate::now_unix();
                 let (spent, fees) = info.spent(now);
@@ -315,10 +320,13 @@ pub(crate) struct VaultDoc {
 /// - **10**: an API key's rule may put the key in a query parameter, `query_param` (#8940). An
 ///   older build would read such a rule as one with an empty header name, so the format number
 ///   tells it this file is newer instead.
-pub(crate) const VAULT_FORMAT: u32 = 10;
+/// - **11**: an API key's rule may have limits, `allow_paths`, `deny_paths` and `query_values`
+///   (#9841). An older build would drop them unread and send what they refuse, so the format
+///   number tells it this file is newer instead.
+pub(crate) const VAULT_FORMAT: u32 = 11;
 
 /// Every format this build reads. Older ones are migrated to `VAULT_FORMAT` when read.
-pub(crate) const READABLE_FORMATS: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+pub(crate) const READABLE_FORMATS: [u32; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 /// A secret as a request names it: by its name, or by its stable id.
 #[derive(Clone, Debug, PartialEq, Eq)]
