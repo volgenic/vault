@@ -100,7 +100,9 @@ key) as soon as the host pins it.
 - `rustup` (the script adds the targets it needs).
 - For the Linux targets: [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild)
   (`cargo install cargo-zigbuild`) and [zig](https://ziglang.org/download/) on `PATH` (0.13 works).
-  Zig is the C cross compiler that `ring` (rustls's crypto) needs for aarch64, and the musl linker.
+  Zig cross-compiles the C code in `ring`. Keep the release script's `rust-lld` override for
+  both Linux targets so they use the musl bundled with Rust. Linking with Zig 0.17.1 instead
+  selected Zig's allocator, which retained memory across successive requests (#13138).
 - `gh`, logged in with permission to create releases on `volgenic/vault`.
 - `ssh-keygen` (OpenSSH 8.1 or later; every macOS and Linux has it), and the release key (above),
   named by `VAULT_RELEASE_KEY`. `--publish` and `--add` refuse to run without it, refuse a key
