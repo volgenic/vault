@@ -81,7 +81,9 @@ for target in $TARGETS; do
         echo "needs cargo-zigbuild and zig: cargo install cargo-zigbuild, and zig from https://ziglang.org/download/" >&2
         exit 1
       }
-      cargo zigbuild --release --locked --target "$target"
+      # Use Zig to compile C dependencies, but link Rust's bundled musl. Zig's
+      # allocator retains memory across short-lived request threads (#13138).
+      cargo zigbuild --release --locked --target "$target" --config "target.$target.linker='rust-lld'"
       ;;
     *) echo "unknown target $target" >&2; exit 1 ;;
   esac
