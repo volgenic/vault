@@ -124,6 +124,7 @@ pub(crate) fn url_with_key(
 /// else (R9).
 pub async fn send(
     client: &Client,
+    local: &tokio::runtime::Handle,
     rule: &ProxyRule,
     key: &SecretValue,
     request: &ProxyRequest,
@@ -184,7 +185,7 @@ pub async fn send(
     // R12: withhold any reply that carries the key in any common encoding.
     let forms = scrub::needles(key);
     // A reply can be 10 MiB. Run the scan on the bounded blocking pool.
-    tokio::task::spawn_blocking(move || {
+    local.spawn_blocking(move || {
         let echoed = scrub::contains_any(&body, &forms)
             || reply_headers.iter().any(|(_, value)| scrub::contains_any(value.as_bytes(), &forms));
         if echoed {

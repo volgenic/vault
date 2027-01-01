@@ -189,9 +189,11 @@ echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U
 
 The daemon admits up to 128 connections and returns `busy` at capacity. Each connection runs as a
 Tokio task. Two I/O workers share local sockets and outbound HTTPS, including token renewals.
-Mio selects epoll on Linux and kqueue on macOS. Blocking work such as audit writes and backups
-uses up to eight additional workers, created on demand. A caller waiting for a streamed reply
-holds a connection slot but no dedicated thread.
+Mio selects epoll on Linux and kqueue on macOS. Local work such as audit writes and backups
+uses up to eight blocking workers. Network operations such as DNS lookups use a separate pool
+of up to four blocking workers. Both pools grow on demand. A slow DNS lookup cannot occupy a
+local worker, even if the lookup outlives the connection timeout. A caller waiting for a
+streamed reply holds a connection slot but no dedicated thread.
 
 - **Protocol 2.** A request may carry `"protocol": 2` and a `"request_id"` (a string of 1 to 128
   printable ASCII characters, or a whole number). Every reply, errors included, carries

@@ -56,6 +56,8 @@ const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_CONNECTIONS: usize = 128;
 
 struct Server {
+    /// Only used to submit local blocking jobs. The owner lives in run().
+    local: tokio::runtime::Handle,
     paths: Paths,
     owner_uid: u32,
     /// The mirror folder a restored-from-file vault gets: the owner's iCloud Drive on macOS.
@@ -181,7 +183,18 @@ pub fn run() -> Result<(), VaultError> {
         )),
         Err(error) => log(&format!("AUDIT LOG PROBLEM: {error}")),
     }
+    // Tokio's DNS resolver runs getaddrinfo on the calling runtime's blocking
+    // pool. A connect timeout cannot stop a lookup already in libc. Keep all
+    // local jobs on an independent pool, including the audit writes required
+    // to finish a failed call. A current-thread runtime adds no scheduler
+    // threads and needs no driver for spawn_blocking. Keep it alive until
+    // the network runtime and its tasks have shut down.
+    let local = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(8)
+        .thread_name("vault-local")
+        .build()?;
     let server = Arc::new(Server {
+        local: local.handle().clone(),
         paths: paths.clone(),
         owner_uid,
         default_mirror_dir,
@@ -214,12 +227,12 @@ pub fn run() -> Result<(), VaultError> {
         Ok(())
     });
 
-    // Both HTTP clients and all Unix sockets share one runtime. The blocking
-    // pool also serves DNS. Vault jobs here never wait on an async request.
+    // Both HTTP clients (including token refresh) and the Unix sockets share
+    // one reactor. Only network work uses this runtime's blocking pool.
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(8)
+        .max_blocking_threads(4)
         .thread_name("vault-worker")
         .enable_all()
         .build()?
@@ -406,16 +419,16 @@ impl Server {
         work: impl FnOnce(&Server) -> T + Send + 'static,
     ) -> T {
         let server = Arc::clone(self);
-        tokio::task::spawn_blocking(move || work(&server)).await.expect("vault worker stopped")
+        self.local.spawn_blocking(move || work(&server)).await.expect("vault worker stopped")
     }
 
     /// Avoid a round trip through the blocking pool for short, in-memory
     /// parsing and validation. Never use this for locks or I/O.
-    async fn compute<T: Send + 'static>(size: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
+    async fn compute<T: Send + 'static>(&self, size: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
         if size <= 16 * 1024 {
             work()
         } else {
-            tokio::task::spawn_blocking(work).await.expect("vault worker stopped")
+            self.local.spawn_blocking(work).await.expect("vault worker stopped")
         }
     }
 
@@ -589,7 +602,7 @@ impl Server {
             }
         };
         let line_len = line.len();
-        let (envelope, request) = Self::compute(line_len, move || {
+        let (envelope, request) = self.compute(line_len, move || {
             let (envelope, accepted) = protocol::parse_envelope(line.as_slice());
             let request = accepted.and_then(|()| {
                 // Never quote serde's error, which can include a secret (R2).
@@ -1378,7 +1391,7 @@ impl Server {
         });
         let work_size = line_len + if scans_body { call.body.len() } else { 0 };
         let source = Arc::clone(&doc);
-        let (plan, call) = Self::compute(work_size, move || {
+        let (plan, call) = self.compute(work_size, move || {
             let plan = source.find_ref(&call.secret).ok_or_else(|| call.secret.not_found()).and_then(|record| {
                 stream::plan(record, call.host.as_deref(), &call.method, &call.path, &call.headers, &call.body)
             });
@@ -1733,7 +1746,7 @@ impl Server {
         let mut attempt = event.clone();
         attempt.outcome = "sending".into();
         self.record_async(attempt).await?;
-        match proxy::send(&self.client, rule, &record.value, &request).await {
+        match proxy::send(&self.client, &self.local, rule, &record.value, &request).await {
             Ok(response) => {
                 event.outcome = "ok".into();
                 event.status = Some(response.status);
