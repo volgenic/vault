@@ -228,11 +228,12 @@ pub fn run() -> Result<(), VaultError> {
     });
 
     // Both HTTP clients (including token refresh) and the Unix sockets share
-    // one reactor. Only network work uses this runtime's blocking pool.
+    // one reactor. DNS workers start on demand. Allow as many as there are
+    // connection slots so a few slow lookups cannot stall unrelated hosts.
     listener.set_nonblocking(true)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(4)
+        .max_blocking_threads(MAX_CONNECTIONS)
         .thread_name("vault-worker")
         .enable_all()
         .build()?
