@@ -187,6 +187,14 @@ echo '{"op":"totp","id":"c92f14b1c738a77ebeb59e609414c927"}' | nc -U "$S"
 echo '{"op":"proxy","name":"openai","method":"GET","path":"/v1/models"}' | nc -U "$S"
 ```
 
+The daemon admits up to 128 connections and returns `busy` at capacity. Each connection runs as a
+Tokio task. Two I/O workers share local sockets and outbound HTTPS, including token renewals.
+Mio selects epoll on Linux and kqueue on macOS. Local work such as audit writes and backups
+uses up to eight blocking workers. System DNS lookups use a separate pool that grows on
+demand up to the connection limit (128). Idle workers retire. A few slow lookups can then
+run alongside lookups for other hosts, even if the first callers time out. A lookup never
+takes a local worker. A streamed reply holds a connection slot but no dedicated thread.
+
 - **Protocol 2.** A request may carry `"protocol": 2` and a `"request_id"` (a string of 1 to 128
   printable ASCII characters, or a whole number). Every reply, errors included, carries
   `"protocol": 2` and echoes the `request_id` as sent. A request without `protocol` is protocol 1

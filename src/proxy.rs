@@ -4,10 +4,9 @@
 //! certificates are always checked against the operating system's trust store (Security.framework
 //! on macOS, the system's root certificates on Linux), and replies that echo the key are withheld.
 
-use std::io::Read;
 use std::time::Duration;
 
-use reqwest::blocking::Client;
+use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use zeroize::Zeroizing;
 
@@ -47,7 +46,9 @@ pub fn client() -> Result<Client, VaultError> {
     let builder = builder.use_rustls_tls(); // R11: rustls with the system's root certificates
     let builder = test_api_host(builder);
     builder
-        .timeout(TIMEOUT)
+        // The old blocking client timed out each read. An overall deadline
+        // would cut off a reply that continues making progress.
+        .read_timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("volgenic-vault/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -121,8 +122,9 @@ pub(crate) fn url_with_key(
 
 /// Sends the request. `key` goes into `rule.header_name`, or `rule.query_param`, and nowhere
 /// else (R9).
-pub fn send(
+pub async fn send(
     client: &Client,
+    local: &tokio::runtime::Handle,
     rule: &ProxyRule,
     key: &SecretValue,
     request: &ProxyRequest,
@@ -155,11 +157,10 @@ pub fn send(
         headers.insert(header_name, build_header(rule, key)?);
     }
 
-    let response = client
-        .request(method, parsed)
-        .headers(headers)
-        .body(request.body.clone())
-        .send()
+    let send = client.request(method, parsed).headers(headers).body(request.body.clone()).send();
+    let mut response = tokio::time::timeout(TIMEOUT, send)
+        .await
+        .map_err(|_| VaultError::UpstreamFailed("timed out after 30 seconds".into()))?
         .map_err(|error| VaultError::UpstreamFailed(describe_send_error(&error)))?;
 
     let status = response.status().as_u16();
@@ -172,22 +173,28 @@ pub fn send(
         reply_headers.push((name.as_str().to_string(), text));
     }
     let mut body = Vec::new();
-    response
-        .take(MAX_REPLY_BODY as u64 + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| VaultError::UpstreamFailed("the reply was cut off".into()))?;
-    if body.len() > MAX_REPLY_BODY {
-        return Err(VaultError::ReplyTooLarge);
+    while let Some(piece) = response.chunk().await
+        .map_err(|_| VaultError::UpstreamFailed("the reply was cut off".into()))?
+    {
+        if piece.len() > MAX_REPLY_BODY - body.len() {
+            return Err(VaultError::ReplyTooLarge);
+        }
+        body.extend_from_slice(&piece);
     }
 
     // R12: withhold any reply that carries the key in any common encoding.
     let forms = scrub::needles(key);
-    let echoed = scrub::contains_any(&body, &forms)
-        || reply_headers.iter().any(|(_, value)| scrub::contains_any(value.as_bytes(), &forms));
-    if echoed {
-        return Err(VaultError::EchoBlocked);
-    }
-    Ok(ProxyReply { status, headers: reply_headers, body })
+    // A reply can be 10 MiB. Run the scan on the bounded blocking pool.
+    local.spawn_blocking(move || {
+        let echoed = scrub::contains_any(&body, &forms)
+            || reply_headers.iter().any(|(_, value)| scrub::contains_any(value.as_bytes(), &forms));
+        if echoed {
+            return Err(VaultError::EchoBlocked);
+        }
+        Ok(ProxyReply { status, headers: reply_headers, body })
+    })
+    .await
+    .map_err(|_| VaultError::Busy)?
 }
 
 /// The auth header's value: the rule's prefix, the key, the rule's suffix. Marked sensitive so
@@ -205,7 +212,7 @@ fn build_header(rule: &ProxyRule, key: &SecretValue) -> Result<HeaderValue, Vaul
 }
 
 #[cfg(not(feature = "test-upstream"))]
-fn test_api_host(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+fn test_api_host(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     builder
 }
 
@@ -213,7 +220,7 @@ fn test_api_host(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking
 /// that `proxy` sends to 127.0.0.1 (at the rule's port), and `VAULT_TEST_CA` (a PEM file) is
 /// trusted besides the system's roots, so a local server can stand in for an API over real TLS.
 #[cfg(feature = "test-upstream")]
-fn test_api_host(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+fn test_api_host(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let Ok(host) = std::env::var("VAULT_TEST_API_HOST") else { return builder };
     let mut builder = builder.resolve(&host, std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
     if let Some(pem) = std::env::var("VAULT_TEST_CA").ok().and_then(|path| std::fs::read(path).ok()) {

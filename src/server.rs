@@ -7,17 +7,19 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::audit::{self, AuditEvent};
@@ -54,6 +56,8 @@ const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_CONNECTIONS: usize = 128;
 
 struct Server {
+    /// Only used to submit local blocking jobs. The owner lives in run().
+    local: tokio::runtime::Handle,
     paths: Paths,
     owner_uid: u32,
     /// The mirror folder a restored-from-file vault gets: the owner's iCloud Drive on macOS.
@@ -63,8 +67,8 @@ struct Server {
     vault: Mutex<Option<Vault>>,
     /// A read-only copy for agents' requests (list, 2FA, proxy), replaced after every change.
     snapshot: RwLock<Option<Arc<VaultDoc>>>,
-    client: reqwest::blocking::Client,
-    /// The async client and runtime for `stream` (R39).
+    client: reqwest::Client,
+    /// The async client for `stream` (R39).
     streamer: Streamer,
     /// What upstream replies said about each credential (`health`).
     health: Mutex<HealthBook>,
@@ -73,14 +77,13 @@ struct Server {
     audit_check: Mutex<audit::Checkpoint>,
     /// One lock per login the vault renews, by secret id: one renewal of a login at a time, so
     /// two calls that find it due never spend the same refresh token twice (`renew_login`).
-    renewing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    renewing: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// What Volgenic's server relayed in the last hour and recent refusals (`relay`, #9837),
     /// saved to `relayed.json` after each relayed request, so a restart doesn't reset the caps.
     relay: Mutex<RelayBook>,
     /// The last renewal attempt of each login, by secret id: when, and whether it worked
     /// (`renew_login`'s back-off).
     last_renewal: Mutex<HashMap<String, (std::time::Instant, bool)>>,
-    active: AtomicUsize,
 }
 
 fn log(message: &str) {
@@ -180,7 +183,18 @@ pub fn run() -> Result<(), VaultError> {
         )),
         Err(error) => log(&format!("AUDIT LOG PROBLEM: {error}")),
     }
+    // Tokio's DNS resolver runs getaddrinfo on the calling runtime's blocking
+    // pool. A connect timeout cannot stop a lookup already in libc. Keep all
+    // local jobs on an independent pool, including the audit writes required
+    // to finish a failed call. A current-thread runtime adds no scheduler
+    // threads and needs no driver for spawn_blocking. Keep it alive until
+    // the network runtime and its tasks have shut down.
+    let local = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(8)
+        .thread_name("vault-local")
+        .build()?;
     let server = Arc::new(Server {
+        local: local.handle().clone(),
         paths: paths.clone(),
         owner_uid,
         default_mirror_dir,
@@ -193,7 +207,6 @@ pub fn run() -> Result<(), VaultError> {
         renewing: Mutex::new(HashMap::new()),
         relay: Mutex::new(relay),
         last_renewal: Mutex::new(HashMap::new()),
-        active: AtomicUsize::new(0),
     });
     let mut event = AuditEvent::new("daemon", "started");
     event.detail = Some(format!(
@@ -214,45 +227,64 @@ pub fn run() -> Result<(), VaultError> {
         Ok(())
     });
 
-    // Token upkeep (R39): only kinds with a refresher need it (Codex and Grok logins; a Claude
-    // plan has none).
+    // Both HTTP clients (including token refresh) and the Unix sockets share
+    // one reactor. DNS workers start on demand. Allow as many as there are
+    // connection slots so a few slow lookups cannot stall unrelated hosts.
+    listener.set_nonblocking(true)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(MAX_CONNECTIONS)
+        .thread_name("vault-worker")
+        .enable_all()
+        .build()?
+        .block_on(serve(server, listener))
+}
+
+async fn serve(server: Arc<Server>, listener: UnixListener) -> Result<(), VaultError> {
+    let listener = tokio::net::UnixListener::from_std(listener)?;
     if kinds::any_refresher() {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || {
+        tokio::spawn(async move {
             loop {
-                server.upkeep();
-                std::thread::sleep(Duration::from_secs(60));
+                server.upkeep().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
     }
 
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let server = Arc::clone(&server);
-        if server.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            server.active.fetch_sub(1, Ordering::SeqCst);
-            let mut stream = stream;
-            let _ = reply(&mut stream, &Envelope::default(), &ErrorReply::from(&VaultError::Busy));
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (mut socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                log(&format!("accept failed: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            // Do not queue tasks for rejected clients. This is one small fixed line.
+            reply(&Envelope::default(), &ErrorReply::from(&VaultError::Busy)).send(&mut socket).await;
             continue;
-        }
-        std::thread::spawn(move || {
-            server.handle(stream);
-            server.active.fetch_sub(1, Ordering::SeqCst);
+        };
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _slot = slot;
+            server.handle(socket).await;
         });
     }
-    Ok(())
 }
-
 
 /// Reads one request line straight into a buffer that is wiped when dropped, through a chunk
 /// that is wiped too: no ordinary buffer ever holds a request, which may carry a typed value or
 /// the recovery key (R1, R27). Returns the line and any bytes read past it.
-fn read_request_line(stream: &mut UnixStream) -> Result<(WipingBuf, Vec<u8>), VaultError> {
+async fn read_request_line(stream: &mut UnixStream) -> Result<(WipingBuf, Vec<u8>), VaultError> {
     let too_long = || VaultError::BadRequest("unreadable or over 2 MiB".into());
-    let mut data = WipingBuf::with_capacity(64 * 1024);
+    let mut data = WipingBuf::with_capacity(4096);
     let mut chunk = Zeroizing::new(vec![0u8; 16 * 1024]);
     loop {
-        let n = match stream.read(&mut chunk[..]) {
+        let n = match timeout(Duration::from_secs(10), stream.read(&mut chunk[..])).await.map_err(|_| too_long())? {
             Ok(n) => n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(too_long()),
@@ -281,7 +313,7 @@ fn read_request_line(stream: &mut UnixStream) -> Result<(WipingBuf, Vec<u8>), Va
 /// Reads the bytes that follow a request line: a `restore`'s backup file (ciphertext, at most
 /// `backup::MAX_BACKUP_BYTES`) or a `stream`'s request body (at most `stream::MAX_BODY`):
 /// exactly `len` bytes. Neither holds a stored value, so an ordinary buffer is fine.
-fn read_payload(stream: &mut UnixStream, mut data: Vec<u8>, len: usize, max: usize) -> Result<Vec<u8>, VaultError> {
+async fn read_payload(stream: &mut UnixStream, mut data: Vec<u8>, len: usize, max: usize) -> Result<Vec<u8>, VaultError> {
     if len > max {
         return Err(VaultError::BadRequest(if max == backup::MAX_BACKUP_BYTES {
             format!("the backup is over {} MiB, larger than any backup the vault writes", max / (1024 * 1024))
@@ -292,23 +324,62 @@ fn read_payload(stream: &mut UnixStream, mut data: Vec<u8>, len: usize, max: usi
     if data.len() > len {
         data.truncate(len);
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let have = data.len();
-    data.resize(len, 0);
-    stream
-        .read_exact(&mut data[have..])
-        .map_err(|_| VaultError::BadRequest("the bytes after the request line ended early".into()))?;
+    // Read into spare capacity, without zeroing a 32 MiB buffer on a reactor
+    // thread. Each successful read starts a fresh idle period.
+    let mut input = stream.take((len - data.len()) as u64);
+    let early = || VaultError::BadRequest("the bytes after the request line ended early".into());
+    while data.len() < len {
+        data.reserve((len - data.len()).min(64 * 1024));
+        let n = timeout(Duration::from_secs(60), input.read_buf(&mut data))
+            .await
+            .map_err(|_| early())?
+            .map_err(|_| early())?;
+        if n == 0 {
+            return Err(early());
+        }
+    }
     Ok(data)
 }
 
-/// Writes one reply line: the reply's fields plus this daemon's protocol version and the
+/// Only the async connection task owns the socket. A fill reply stays in its
+/// original wiped buffer until the last write or a disconnect.
+enum Reply {
+    Json(Vec<u8>),
+    Fill(WipingBuf),
+}
+
+impl Reply {
+    async fn send(self, socket: &mut UnixStream) {
+        let bytes = match &self {
+            Reply::Json(bytes) => bytes.as_slice(),
+            Reply::Fill(line) => line.as_slice(),
+        };
+        let _ = stream::write_bytes(socket, bytes).await;
+    }
+}
+
+/// Encodes one reply line: the reply's fields plus this daemon's protocol version and the
 /// request's id, echoed as it came (protocol 2).
-fn reply<T: serde::Serialize>(stream: &mut UnixStream, envelope: &Envelope, value: &T) -> std::io::Result<()> {
+fn reply<T: serde::Serialize>(envelope: &Envelope, value: &T) -> Reply {
     let framed = Framed { body: value, protocol: protocol::PROTOCOL_VERSION, request_id: envelope.request_id.as_ref() };
     let mut line = serde_json::to_vec(&framed).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"encoding\"}".to_vec());
     line.push(b'\n');
-    stream.write_all(&line)?;
-    stream.flush()
+    Reply::Json(line)
+}
+
+// The proxy buffers its bounded reply. Encode it on a blocking worker.
+fn proxy_reply(envelope: &Envelope, response: proxy::ProxyReply) -> Reply {
+    let (body, body_base64) = match String::from_utf8(response.body) {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(BASE64.encode(error.into_bytes()))),
+    };
+    reply(envelope, &ProxyReplyOut {
+        ok: true,
+        status: response.status,
+        headers: response.headers.into_iter().map(|(k, v)| [k, v]).collect(),
+        body,
+        body_base64,
+    })
 }
 
 /// A `stream` request, read.
@@ -318,7 +389,7 @@ struct StreamCall {
     method: String,
     path: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: bytes::Bytes,
     idle: u64,
 }
 
@@ -337,11 +408,39 @@ fn with_peer(mut event: AuditEvent, caller: &Caller) -> AuditEvent {
     event
 }
 
-fn error_reply(stream: &mut UnixStream, caller: &Caller, error: &VaultError) -> std::io::Result<()> {
-    reply(stream, &caller.envelope, &ErrorReply::from(error))
+fn error_reply(caller: &Caller, error: &VaultError) -> Reply {
+    reply(&caller.envelope, &ErrorReply::from(error))
 }
 
 impl Server {
+    /// Never park an I/O worker waiting for the filesystem or the vault lock.
+    /// Callers await the job before starting network I/O or writing a reply.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Server) -> T + Send + 'static,
+    ) -> T {
+        let server = Arc::clone(self);
+        self.local.spawn_blocking(move || work(&server)).await.expect("vault worker stopped")
+    }
+
+    /// Avoid a round trip through the blocking pool for short, in-memory
+    /// parsing and validation. Never use this for locks or I/O.
+    async fn compute<T: Send + 'static>(&self, size: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
+        if size <= 16 * 1024 {
+            work()
+        } else {
+            self.local.spawn_blocking(work).await.expect("vault worker stopped")
+        }
+    }
+
+    async fn audit_async(self: &Arc<Self>, event: AuditEvent) {
+        self.blocking(move |server| server.audit(event)).await
+    }
+
+    async fn record_async(self: &Arc<Self>, event: AuditEvent) -> Result<(), VaultError> {
+        self.blocking(move |server| server.record(event)).await
+    }
+
     fn snapshot(&self) -> Result<Arc<VaultDoc>, VaultError> {
         let snapshot = self.snapshot.read().map_err(|_| VaultError::Busy)?;
         snapshot.as_ref().map(Arc::clone).ok_or(VaultError::NotInitialized)
@@ -407,14 +506,13 @@ impl Server {
     /// Audits a command's outcome, best effort, and turns it into the reply.
     fn finish<T: serde::Serialize>(
         &self,
-        stream: &mut UnixStream,
         peer: &Caller,
         op: &str,
         name: Option<&str>,
         result: Result<T, VaultError>,
-    ) -> std::io::Result<()> {
+    ) -> Reply {
         match result {
-            Ok(value) => reply(stream, &peer.envelope, &value),
+            Ok(value) => reply(&peer.envelope, &value),
             Err(error) => {
                 let mut event = AuditEvent::new(op, &format!("denied: {}", error.code()));
                 event.name = name.map(str::to_string);
@@ -427,7 +525,7 @@ impl Server {
                     event.detail = Some(why.clone());
                 }
                 self.audit(with_peer(event, peer));
-                error_reply(stream, peer, &error)
+                error_reply(peer, &error)
             }
         }
     }
@@ -487,45 +585,42 @@ impl Server {
             .collect()
     }
 
-    fn handle(&self, mut stream: UnixStream) {
+    async fn handle(self: &Arc<Self>, mut stream: UnixStream) {
         // R22: only the owner's user ID. R23: the caller's pid and program are a hint.
         let Some(peer) = platform::peer_of(stream.as_raw_fd()) else { return };
         let mut peer = Caller { peer, envelope: Envelope::default() };
         if peer.peer.uid != self.owner_uid {
             let mut event = AuditEvent::new("connect", "denied: not the owner's user ID");
             event.detail = Some(format!("uid {}", peer.peer.uid));
-            self.audit(with_peer(event, &peer));
+            self.audit_async(with_peer(event, &peer)).await;
             return;
         }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-        let (line, rest) = match read_request_line(&mut stream) {
+        let (line, rest) = match read_request_line(&mut stream).await {
             Ok(read) => read,
             Err(error) => {
-                self.audit(with_peer(AuditEvent::new("request", &format!("denied: {}", error.code())), &peer));
-                let _ = error_reply(&mut stream, &peer, &error);
+                self.deny(&mut stream, &peer, "request", error).await;
                 return;
             }
         };
-        let (envelope, accepted) = protocol::parse_envelope(line.as_slice());
+        let line_len = line.len();
+        let (envelope, request) = self.compute(line_len, move || {
+            let (envelope, accepted) = protocol::parse_envelope(line.as_slice());
+            let request = accepted.and_then(|()| {
+                // Never quote serde's error, which can include a secret (R2).
+                protocol::parse_request(line.as_slice()).map_err(|_| {
+                    VaultError::BadRequest("not a valid request; see the protocol in the README".into())
+                })
+            });
+            (envelope, request)
+        }).await;
         peer.envelope = envelope;
-        if let Err(error) = accepted {
-            self.audit(with_peer(AuditEvent::new("request", &format!("denied: {}", error.code())), &peer));
-            let _ = error_reply(&mut stream, &peer, &error);
-            return;
-        }
-        let request: Request = match protocol::parse_request(line.as_slice()) {
+        let request = match request {
             Ok(request) => request,
-            Err(_) => {
-                // A fixed message: serde's own can quote a field's value, which may be a secret (R2).
-                let error = VaultError::BadRequest("not a valid request; see the protocol in the README".into());
-                self.audit(with_peer(AuditEvent::new("request", "denied: bad_request"), &peer));
-                let _ = error_reply(&mut stream, &peer, &error);
+            Err(error) => {
+                self.deny(&mut stream, &peer, "request", error).await;
                 return;
             }
         };
-        drop(line);
         // `restore FILE` sends the backup's bytes after the line (ciphertext only).
         let following = match &request {
             Request::Restore { backup_len: Some(len), .. } => Some(("restore", *len, backup::MAX_BACKUP_BYTES)),
@@ -533,33 +628,52 @@ impl Server {
             _ => None,
         };
         let payload = match following {
-            Some((op, len, max)) => match read_payload(&mut stream, rest, len, max) {
+            Some((op, len, max)) => match read_payload(&mut stream, rest, len, max).await {
                 Ok(data) => Some(data),
                 Err(error) => {
-                    self.audit(with_peer(AuditEvent::new(op, &format!("denied: {}", error.code())), &peer));
-                    let _ = error_reply(&mut stream, &peer, &error);
+                    self.deny(&mut stream, &peer, op, error).await;
                     return;
                 }
             },
             None => None,
         };
-        let _ = self.dispatch(&mut stream, &peer, request, payload);
+        let response = match request {
+            Request::Proxy { secret, host, port, method, path, headers, body, body_base64 } => {
+                match self.snapshot() {
+                    Ok(doc) => match self.proxy(&doc, &secret, (host, port), method, path, headers, body, body_base64, &peer).await {
+                        Ok(response) => self.blocking(move |_| proxy_reply(&peer.envelope, response)).await,
+                        Err(error) => error_reply(&peer, &error),
+                    },
+                    Err(error) => self.blocking(move |s| s.finish::<OkReply>(&peer, "proxy", Some(&secret.label()), Err(error))).await,
+                }
+            }
+            Request::Stream { secret, host, method, path, headers, body_len: _, idle_timeout_secs } => {
+                let idle = idle_timeout_secs.unwrap_or(stream::DEFAULT_IDLE_SECS).clamp(1, stream::MAX_IDLE_SECS);
+                let call = StreamCall { secret, host, method, path, headers, body: payload.unwrap_or_default().into(), idle };
+                match self.stream(&mut stream, &peer, call, line_len).await {
+                    Ok(()) => return,
+                    Err(error) => error_reply(&peer, &error),
+                }
+            }
+            other => self.blocking(move |s| s.dispatch(&peer, other, payload)).await,
+        };
+        response.send(&mut stream).await;
     }
 
-    fn dispatch(
-        &self,
-        stream: &mut UnixStream,
-        peer: &Caller,
-        request: Request,
-        payload: Option<Vec<u8>>,
-    ) -> std::io::Result<()> {
+    async fn deny(self: &Arc<Self>, socket: &mut UnixStream, peer: &Caller, op: &str, error: VaultError) {
+        let event = AuditEvent::new(op, &format!("denied: {}", error.code()));
+        self.audit_async(with_peer(event, peer)).await;
+        error_reply(peer, &error).send(socket).await;
+    }
+
+    fn dispatch(&self, peer: &Caller, request: Request, payload: Option<Vec<u8>>) -> Reply {
         match request {
             Request::List => {
                 let result = self.snapshot().and_then(|doc| {
                     self.record(with_peer(AuditEvent::new("list", "ok"), peer))?;
                     Ok(ListReply { ok: true, secrets: doc.summaries() })
                 });
-                self.finish(stream, peer, "list", None, result)
+                self.finish(peer, "list", None, result)
             }
             Request::Totp { secret } => {
                 let result = self.admit_relayed(peer, relay::Op::Totp, || self.reached(std::slice::from_ref(&secret)));
@@ -576,29 +690,16 @@ impl Server {
                         seconds_left: code.seconds_left,
                     })
                 });
-                self.finish(stream, peer, "totp", Some(&secret.label()), result)
+                self.finish(peer, "totp", Some(&secret.label()), result)
             }
-            Request::Proxy { secret, host, port, method, path, headers, body, body_base64 } => {
-                match self.snapshot() {
-                    Ok(doc) => match self.proxy(&doc, &secret, (host, port), method, path, headers, body, body_base64, peer) {
-                        Ok(out) => reply(stream, &peer.envelope, &out),
-                        Err(error) => error_reply(stream, peer, &error),
-                    },
-                    Err(error) => self.finish::<OkReply>(stream, peer, "proxy", Some(&secret.label()), Err(error)),
-                }
-            }
-            Request::Stream { secret, host, method, path, headers, body_len: _, idle_timeout_secs } => {
-                let idle = idle_timeout_secs.unwrap_or(stream::DEFAULT_IDLE_SECS).clamp(1, stream::MAX_IDLE_SECS);
-                let call = StreamCall { secret, host, method, path, headers, body: payload.unwrap_or_default(), idle };
-                self.stream(stream, peer, call)
-            }
+            Request::Stream { .. } | Request::Proxy { .. } => unreachable!("handled asynchronously"),
             Request::Health => {
                 let result = self.snapshot().and_then(|doc| {
                     self.record(with_peer(AuditEvent::new("health", "ok"), peer))?;
                     let book = self.health.lock().unwrap_or_else(|e| e.into_inner());
                     Ok(HealthReply { ok: true, credentials: book.report(&doc, crate::now_unix()) })
                 });
-                self.finish(stream, peer, "health", None, result)
+                self.finish(peer, "health", None, result)
             }
             Request::AddSealed { name, kind, sealed_base64, replace } => {
                 let result = (|| {
@@ -646,7 +747,7 @@ impl Server {
                     self.note_relayed_refusal(peer, relay::Op::AddSealed, &stored);
                     stored.map(|(secret, backup, replaced)| AddSealedReply { ok: true, secret, replaced, backup })
                 })();
-                self.finish(stream, peer, "add_sealed", Some(&name), result)
+                self.finish(peer, "add_sealed", Some(&name), result)
             }
             Request::ImportPlan { plans } => {
                 let result = self.with_vault(|vault| vault.import_plans(plans)).map(|(results, backup)| {
@@ -678,7 +779,7 @@ impl Server {
                         .collect();
                     ImportReply { ok: true, plans, backup }
                 });
-                self.finish(stream, peer, "import_plan", None, result)
+                self.finish(peer, "import_plan", None, result)
             }
             Request::ImportLogin { logins } => {
                 let result = self.with_vault(|vault| vault.import_logins(logins)).map(|(results, backup)| {
@@ -695,7 +796,7 @@ impl Server {
                         .collect();
                     ImportLoginReply { ok: true, logins, backup }
                 });
-                self.finish(stream, peer, "import_login", None, result)
+                self.finish(peer, "import_login", None, result)
             }
             Request::ClaimRefresh { secret, version } => {
                 let result = self.with_vault(|vault| vault.claim_refresh(&secret, version)).map(|(secret, already, backup)| {
@@ -706,7 +807,7 @@ impl Server {
                     }
                     ClaimReply { ok: true, secret, claimed: true, already, backup }
                 });
-                self.finish(stream, peer, "claim_refresh", Some(&secret.label()), result)
+                self.finish(peer, "claim_refresh", Some(&secret.label()), result)
             }
             Request::Status => {
                 let guard = self.vault.lock().unwrap_or_else(|e| e.into_inner());
@@ -732,7 +833,6 @@ impl Server {
                 }
                 self.audit(with_peer(AuditEvent::new("status", "ok"), peer));
                 reply(
-                    stream,
                     &peer.envelope,
                     &StatusReply {
                         ok: true,
@@ -753,12 +853,12 @@ impl Server {
             Request::Audit { all } => {
                 let report = self.audit_report(all);
                 self.audit(with_peer(AuditEvent::new("audit", "ok"), peer));
-                reply(stream, &peer.envelope, &report)
+                reply(&peer.envelope, &report)
             }
             Request::Lease { job, recipient, secrets, ttl_seconds } => {
-                self.lease(stream, peer, &job, &recipient, &secrets, ttl_seconds)
+                self.lease(peer, &job, &recipient, &secrets, ttl_seconds)
             }
-            Request::Sign { secret, fields } => self.sign(stream, peer, &secret, &fields.args()),
+            Request::Sign { secret, fields } => self.sign(peer, &secret, &fields.args()),
             Request::SignCancel {
                 secret,
                 chain,
@@ -782,30 +882,30 @@ impl Server {
                     ladder_max_fee_per_gas,
                     on_behalf_of: on_behalf_of.as_deref(),
                 };
-                self.sign_cancel(stream, peer, &secret, &args)
+                self.sign_cancel(peer, &secret, &args)
             }
             Request::Fill { secret, origin, fields, engine, tab, on_behalf_of } => {
                 let notes = [fill::note(engine), fill::note(tab), fill::note(on_behalf_of)];
-                self.fill(stream, peer, &secret, &origin, &fields, &notes)
+                self.fill(peer, &secret, &origin, &fields, &notes)
             }
             Request::GenerateLogin { name, site, username, length } => {
                 let result = self
                     .with_vault(|vault| vault.generate_login(&name, &site, &username, length))
                     .map(|(secret, backup)| AddReply { ok: true, secret, backup });
-                self.finish(stream, peer, "generate-login", Some(&name), result)
+                self.finish(peer, "generate-login", Some(&name), result)
             }
             Request::WalletCreate { name, chain, caps, recovery_key } => {
                 let result = wallet::Chain::parse(&chain).and_then(|chain| {
                     self.with_vault(|vault| vault.create_wallet(&name, chain, caps, recovery_key))
                         .map(|(secret, backup)| WalletReply { ok: true, secret, backup })
                 });
-                self.finish(stream, peer, "wallet-create", Some(&name), result)
+                self.finish(peer, "wallet-create", Some(&name), result)
             }
             Request::WalletCaps { secret, caps, recovery_key, version } => {
                 let result = self
                     .with_vault(|vault| vault.set_wallet_caps(&secret, caps, recovery_key, version))
                     .map(|(secret, backup)| WalletReply { ok: true, secret, backup });
-                self.finish(stream, peer, "wallet-caps", Some(&secret.label()), result)
+                self.finish(peer, "wallet-caps", Some(&secret.label()), result)
             }
             Request::Add { name, kind, site, rule, username, app, leasable, value } => {
                 let result = (|| {
@@ -818,7 +918,7 @@ impl Server {
                     self.with_vault(|vault| vault.add(new))
                         .map(|(secret, backup)| AddReply { ok: true, secret, backup })
                 })();
-                self.finish(stream, peer, "add", Some(&name), result)
+                self.finish(peer, "add", Some(&name), result)
             }
             Request::Delete { secret } => {
                 let result = self
@@ -829,7 +929,7 @@ impl Server {
                         deleted
                     })
                     .map(|backup| BackupReply { ok: true, backup });
-                self.finish(stream, peer, "delete", Some(&secret.label()), result)
+                self.finish(peer, "delete", Some(&secret.label()), result)
             }
             Request::Rename { secret, new_name } => {
                 let result = self
@@ -840,7 +940,7 @@ impl Server {
                         renamed
                     })
                     .map(|(secret, backup)| RenameReply { ok: true, secret, backup });
-                self.finish(stream, peer, "rename", Some(&secret.label()), result)
+                self.finish(peer, "rename", Some(&secret.label()), result)
             }
             Request::NarrowRule { secret, rule } => {
                 let result = self
@@ -852,20 +952,20 @@ impl Server {
                         narrowed
                     })
                     .map(|(secret, backup)| NarrowRuleReply { ok: true, secret, changed: backup.is_some(), backup });
-                self.finish(stream, peer, "narrow-rule", Some(&secret.label()), result)
+                self.finish(peer, "narrow-rule", Some(&secret.label()), result)
             }
             Request::SetRule { secret, header, query, recovery_key, version } => {
                 let result = crate::protocol::key_spec(header.as_deref(), query.as_deref())
                     .and_then(rules::parse_placement)
                     .and_then(|placement| self.with_vault(|vault| vault.set_rule(&secret, placement, recovery_key, version)))
                     .map(|(secret, was, backup)| SetRuleReply { ok: true, secret, was, backup });
-                self.finish(stream, peer, "set-rule", Some(&secret.label()), result)
+                self.finish(peer, "set-rule", Some(&secret.label()), result)
             }
             Request::ConfirmKit { recovery_key } => {
                 let result = self
                     .with_vault(|vault| vault.confirm_kit(recovery_key))
                     .map(|(backup, kit_path)| ConfirmKitReply { ok: true, kit_path, backup });
-                self.finish(stream, peer, "confirm-kit", None, result)
+                self.finish(peer, "confirm-kit", None, result)
             }
             Request::Reset { recovery_key } => {
                 let result = (|| {
@@ -884,7 +984,7 @@ impl Server {
                         kit_path: outcome.kit_path,
                     })
                 })();
-                self.finish(stream, peer, "reset", None, result)
+                self.finish(peer, "reset", None, result)
             }
             Request::Restore { recovery_key, backup_len: _, source } => {
                 let result = (|| {
@@ -912,11 +1012,11 @@ impl Server {
                         backup,
                     })
                 })();
-                self.finish(stream, peer, "restore", None, result)
+                self.finish(peer, "restore", None, result)
             }
             Request::Backup => {
                 let result = self.with_vault(Vault::backup).map(|backup| BackupReply { ok: true, backup });
-                self.finish(stream, peer, "backup-request", None, result)
+                self.finish(peer, "backup-request", None, result)
             }
             Request::VerifyBackup => {
                 let result = self.with_vault(|vault| vault.check_newest());
@@ -926,7 +1026,7 @@ impl Server {
                     self.audit(with_peer(event, peer));
                 }
                 let result = result.map(|check| VerifyBackupReply { ok: true, check });
-                self.finish(stream, peer, "verify-backup", None, result)
+                self.finish(peer, "verify-backup", None, result)
             }
             Request::ReadBackup => {
                 let result = self.with_vault(|vault| vault.read_newest()).and_then(|(file, data)| {
@@ -935,7 +1035,7 @@ impl Server {
                     self.record(with_peer(event, peer))?;
                     Ok(ReadBackupReply { ok: true, file: file.display().to_string(), data_base64: BASE64.encode(data) })
                 });
-                self.finish(stream, peer, "read-backup", None, result)
+                self.finish(peer, "read-backup", None, result)
             }
             Request::MirrorPlan => {
                 let result = self.with_vault(|vault| {
@@ -948,7 +1048,7 @@ impl Server {
                         keep_generations: vault.held_generations(),
                     })
                 });
-                self.finish(stream, peer, "mirror-plan", None, result)
+                self.finish(peer, "mirror-plan", None, result)
             }
             Request::MirrorReport { ok, newest_file, newest_generation, copied, already_there, detail } => {
                 let result = self.with_vault(|vault| {
@@ -974,7 +1074,7 @@ impl Server {
                     self.audit(with_peer(event, peer));
                     Ok(OkReply { ok: true })
                 });
-                self.finish(stream, peer, "mirror-report", None, result)
+                self.finish(peer, "mirror-report", None, result)
             }
         }
     }
@@ -985,13 +1085,12 @@ impl Server {
     /// the answer leaves (R28); no line, no lease. A refusal is one line naming the refused secrets.
     fn lease(
         &self,
-        out: &mut UnixStream,
         peer: &Caller,
         job: &str,
         recipient: &str,
         secrets: &[SecretRef],
         ttl_seconds: u64,
-    ) -> std::io::Result<()> {
+    ) -> Reply {
         let result = (|| -> Result<LeaseReply, VaultError> {
             let terms = lease::terms(job, recipient, ttl_seconds, crate::now_unix())?;
             lease::check_secrets(secrets)?;
@@ -1020,7 +1119,7 @@ impl Server {
             Ok(LeaseReply { ok: true, sealed, missing, expires_at: terms.expires_at.clone(), job: terms.job.clone() })
         })();
         match result {
-            Ok(reply_value) => reply(out, &peer.envelope, &reply_value),
+            Ok(reply_value) => reply(&peer.envelope, &reply_value),
             Err(error) => {
                 let mut event = AuditEvent::new("lease", &format!("denied: {}", error.code()));
                 let shown_job: String = job.chars().filter(|c| !c.is_control()).take(lease::MAX_JOB_CHARS).collect();
@@ -1029,7 +1128,7 @@ impl Server {
                     event.name = Some(names.join(", "));
                 }
                 self.audit(with_peer(event, peer));
-                error_reply(out, peer, &error)
+                error_reply(peer, &error)
             }
         }
     }
@@ -1041,13 +1140,12 @@ impl Server {
     /// one `fill denied: <code>` line. The reply is written by hand into a wiped buffer (R1).
     fn fill(
         &self,
-        out: &mut UnixStream,
         peer: &Caller,
         secret: &SecretRef,
         origin: &str,
         fields: &[String],
         notes: &[Option<String>; 3],
-    ) -> std::io::Result<()> {
+    ) -> Reply {
         let [engine, tab, on_behalf_of] = notes;
         let result = (|| -> Result<WipingBuf, VaultError> {
             let fields = fill::parse_fields(fields)?;
@@ -1064,10 +1162,7 @@ impl Server {
             Ok(line)
         })();
         match result {
-            Ok(line) => {
-                out.write_all(line.as_slice())?;
-                out.flush()
-            }
+            Ok(line) => Reply::Fill(line),
             Err(error) => {
                 let mut event = AuditEvent::new("fill", &format!("denied: {}", error.code()));
                 event.name = Some(secret.label());
@@ -1077,7 +1172,7 @@ impl Server {
                 }
                 event.detail = Some(detail);
                 self.audit(with_peer(event, peer));
-                error_reply(out, peer, &error)
+                error_reply(peer, &error)
             }
         }
     }
@@ -1088,7 +1183,7 @@ impl Server {
     /// records the payment, and an Ethereum ladder's `sign-ladder` line (how many rungs, the top
     /// fee, the worst-case fee, the hashes) is flushed to disk after it: both before the answer
     /// leaves (R28); no line, no signature. A refusal is one `sign denied: <code>` line.
-    fn sign(&self, out: &mut UnixStream, peer: &Caller, secret: &SecretRef, args: &SignArgs<'_>) -> std::io::Result<()> {
+    fn sign(&self, peer: &Caller, secret: &SecretRef, args: &SignArgs<'_>) -> Reply {
         let result = (|| -> Result<SignReply, VaultError> {
             let outcome = self.with_vault(|vault| vault.sign_payment(secret, args, |event| with_peer(event, peer)))?;
             let payment = &outcome.payment;
@@ -1173,7 +1268,7 @@ impl Server {
             Ok(reply)
         })();
         match result {
-            Ok(reply_value) => reply(out, &peer.envelope, &reply_value),
+            Ok(reply_value) => reply(&peer.envelope, &reply_value),
             Err(error) => {
                 let mut event = AuditEvent::new("sign", &format!("denied: {}", error.code()));
                 event.name = Some(secret.label());
@@ -1189,7 +1284,7 @@ impl Server {
                     if shown_for.is_empty() { String::new() } else { format!(", for {shown_for}") }
                 ));
                 self.audit(with_peer(event, peer));
-                error_reply(out, peer, &error)
+                error_reply(peer, &error)
             }
         }
     }
@@ -1198,7 +1293,7 @@ impl Server {
     /// nonce, and its ladder. Its one `sign-cancel` line (the nonce, the fees, what it cancels,
     /// every hash, the caller) is written with the change and flushed before the answer leaves
     /// (R28). A refusal is one `sign-cancel denied: <code>` line.
-    fn sign_cancel(&self, out: &mut UnixStream, peer: &Caller, secret: &SecretRef, args: &CancelArgs<'_>) -> std::io::Result<()> {
+    fn sign_cancel(&self, peer: &Caller, secret: &SecretRef, args: &CancelArgs<'_>) -> Reply {
         let result = (|| -> Result<CancelReply, VaultError> {
             let outcome = self.with_vault(|vault| vault.sign_cancel(secret, args, |event| with_peer(event, peer)))?;
             let cancel = &outcome.cancel;
@@ -1233,7 +1328,7 @@ impl Server {
             })
         })();
         match result {
-            Ok(reply_value) => reply(out, &peer.envelope, &reply_value),
+            Ok(reply_value) => reply(&peer.envelope, &reply_value),
             Err(error) => {
                 let mut event = AuditEvent::new("sign-cancel", &format!("denied: {}", error.code()));
                 event.name = Some(secret.label());
@@ -1247,7 +1342,7 @@ impl Server {
                     if shown_for.is_empty() { String::new() } else { format!(", for {shown_for}") }
                 ));
                 self.audit(with_peer(event, peer));
-                error_reply(out, peer, &error)
+                error_reply(peer, &error)
             }
         }
     }
@@ -1256,10 +1351,20 @@ impl Server {
     /// call, and the line after it with what happened. For a login the vault renews (claimed,
     /// and not refused): renewed first when it is due, and when the upstream answers 401, the
     /// 401 is held back, the login renewed and the call made once more with the new token.
-    fn stream(&self, out: &mut UnixStream, peer: &Caller, call: StreamCall) -> std::io::Result<()> {
+    async fn stream(
+        self: &Arc<Self>,
+        out: &mut UnixStream,
+        peer: &Caller,
+        call: StreamCall,
+        line_len: usize,
+    ) -> Result<(), VaultError> {
         let mut doc = match self.snapshot() {
             Ok(doc) => doc,
-            Err(error) => return self.finish::<OkReply>(out, peer, "stream", Some(&call.secret.label()), Err(error)),
+            Err(error) => {
+                let event = AuditEvent::named("stream", &call.secret.label(), &format!("denied: {}", error.code()));
+                self.audit_async(with_peer(event, peer)).await;
+                return Err(error);
+            }
         };
         let logged_path: String = call.path.split(['?', '#']).next().unwrap_or("").chars().take(200).collect();
         let record = doc.find_ref(&call.secret);
@@ -1268,30 +1373,43 @@ impl Server {
         event.method = Some(call.method.chars().take(16).collect());
         event.path = Some(logged_path);
         let mut event = with_peer(event, peer);
-        let refuse = |error: VaultError, mut event: AuditEvent, out: &mut UnixStream| {
+        let refuse = async |error: VaultError, mut event: AuditEvent| {
             event.outcome = format!("denied: {}", error.code());
             if let VaultError::RuleMismatch(why) | VaultError::BadRequest(why) | VaultError::UpstreamFailed(why) = &error {
                 event.detail = Some(why.clone());
             }
-            self.audit(event);
-            error_reply(out, peer, &error)
+            self.audit_async(event).await;
+            Err(error)
         };
         let Some(record) = record else {
-            return refuse(call.secret.not_found(), event, out);
+            return refuse(call.secret.not_found(), event).await;
         };
         let id = record.id.clone();
-        let plan = match stream::plan(record, call.host.as_deref(), &call.method, &call.path, &call.headers, &call.body) {
+        // Only API key rules with a query parameter or query limits scan
+        // the body. The plan checks are identical on either pool.
+        let scans_body = record.rule.as_ref().is_some_and(|rule| {
+            rule.query_param.is_some() || !rule.query_values.is_empty()
+        });
+        let work_size = line_len + if scans_body { call.body.len() } else { 0 };
+        let source = Arc::clone(&doc);
+        let (plan, call) = self.compute(work_size, move || {
+            let plan = source.find_ref(&call.secret).ok_or_else(|| call.secret.not_found()).and_then(|record| {
+                stream::plan(record, call.host.as_deref(), &call.method, &call.path, &call.headers, &call.body)
+            });
+            (plan, call)
+        }).await;
+        let plan = match plan {
             Ok(plan) => plan,
-            Err(error) => return refuse(error, event, out),
+            Err(error) => return refuse(error, event).await,
         };
         event.host = Some(plan.host.clone());
         // Token upkeep before the call: a login that is due is renewed first.
-        if let Some(refresher) = self.renewable(record) {
+        if let Some(refresher) = self.renewable(record).await {
             let now = crate::now_unix();
             if refresher.due(record.expires_at, now) {
-                match self.renew_login(&id, record.version, "due, before a call", true) {
+                match self.renew_login(&id, record.version, "due, before a call", true).await {
                     Ok(fresh) => doc = fresh,
-                    Err(VaultError::CredentialRefused) => return refuse(VaultError::CredentialRefused, event, out),
+                    Err(VaultError::CredentialRefused) => return refuse(VaultError::CredentialRefused, event).await,
                     // The token it has may still work; the upkeep pass tries again.
                     Err(error) => log(&format!("couldn't renew a login before a call: {}", error.code())),
                 }
@@ -1300,11 +1418,11 @@ impl Server {
         let mut renewed_after_401 = false;
         loop {
             let Some(record) = doc.records.iter().find(|record| record.id == id) else {
-                return refuse(call.secret.not_found(), event, out);
+                return refuse(call.secret.not_found(), event).await;
             };
             let credential = match stream::Credential::of(record) {
                 Ok(credential) => credential,
-                Err(error) => return refuse(error, event, out),
+                Err(error) => return refuse(error, event).await,
             };
             // A login's 401 never reaches the caller as a bare 401 (Codex fails the turn on one,
             // Grok retries it four times): the vault renews and retries once when it may, and
@@ -1313,9 +1431,7 @@ impl Server {
             // R28: the use is on disk before the credential leaves the vault. No line, no request.
             let mut attempt = event.clone();
             attempt.outcome = "sending".into();
-            if let Err(error) = self.record(attempt) {
-                return error_reply(out, peer, &error);
-            }
+            self.record_async(attempt).await?;
             let outcome = self.streamer.run(
                 &plan,
                 &credential,
@@ -1324,19 +1440,19 @@ impl Server {
                 out,
                 &peer.envelope,
                 is_login,
-            );
+            ).await;
             drop(credential);
             if outcome.end == "auth_error" {
                 let mut held = event.clone();
                 held.status = Some(401);
                 held.outcome = "held: auth_error".into();
-                if !renewed_after_401 && self.renewable(record).is_some() {
+                if !renewed_after_401 && self.renewable(record).await.is_some() {
                     // Nothing reached the caller: renew the login and make the call once more.
                     let mut renewing = held.clone();
                     renewing.detail = Some("the upstream answered 401; renewing the login and trying once more".into());
-                    self.audit(renewing);
+                    self.audit_async(renewing).await;
                     renewed_after_401 = true;
-                    match self.renew_login(&id, record.version, "the upstream answered 401", false) {
+                    match self.renew_login(&id, record.version, "the upstream answered 401", false).await {
                         Ok(fresh) => {
                             // Only a new version is worth another try: with none (renewed under a
                             // minute ago, or not renewable after all) the token is the one that
@@ -1347,7 +1463,7 @@ impl Server {
                                 continue;
                             }
                         }
-                        Err(error) => return refuse(error, event, out),
+                        Err(error) => return refuse(error, event).await,
                     }
                 }
                 // No renewal can help: the login isn't claimed yet (the vault may not renew it),
@@ -1357,13 +1473,13 @@ impl Server {
                 // (`kinds::upstream_health`; security audit run 1, lead 4).
                 let unclaimed = record.handover.as_ref().is_some_and(|handover| !handover.claimed);
                 held.detail = Some("the upstream answered 401 and no renewal can fix it; answered as an error line, not a 401".into());
-                self.audit(held);
+                self.audit_async(held).await;
                 if unclaimed {
-                    self.observe(record, HealthState::Expired, Some(401), None);
-                    return refuse(VaultError::LoginAwaitingClaim, event, out);
+                    self.observe(record, HealthState::Expired, Some(401), None).await;
+                    return refuse(VaultError::LoginAwaitingClaim, event).await;
                 }
-                self.observe(record, kinds::upstream_health(record.kind, HealthState::Refused), Some(401), None);
-                return refuse(VaultError::CredentialRefused, event, out);
+                self.observe(record, kinds::upstream_health(record.kind, HealthState::Refused), Some(401), None).await;
+                return refuse(VaultError::CredentialRefused, event).await;
             }
             event.status = outcome.status;
             event.outcome = match (&outcome.error, outcome.head_sent, outcome.end) {
@@ -1382,12 +1498,12 @@ impl Server {
                     _ => String::new(),
                 }
             ));
-            self.audit(event);
+            self.audit_async(event).await;
             if let Some(state) = outcome.health {
-                self.observe(record, kinds::upstream_health(record.kind, state), outcome.status, outcome.reason);
+                self.observe(record, kinds::upstream_health(record.kind, state), outcome.status, outcome.reason).await;
             }
-            return match (outcome.head_sent, &outcome.error) {
-                (false, Some(error)) if outcome.end != "cancelled" => error_reply(out, peer, error),
+            return match (outcome.head_sent, outcome.error) {
+                (false, Some(error)) if outcome.end != "cancelled" => Err(error),
                 _ => Ok(()),
             };
         }
@@ -1396,16 +1512,16 @@ impl Server {
     /// The refresher of a login the vault may renew now: a kind with one, claimed (an imported
     /// login stays the host daemon's until `claim_refresh`), and not refused at this version (a
     /// dead refresh token isn't tried again until a new sign-in replaces it).
-    fn renewable(&self, record: &Record) -> Option<Refresher> {
+    async fn renewable(self: &Arc<Self>, record: &Record) -> Option<Refresher> {
         let refresher = kinds::spec(record.kind)?.refresher?;
         if record.handover.as_ref().is_some_and(|handover| !handover.claimed) {
             return None;
         }
-        let book = self.health.lock().unwrap_or_else(|e| e.into_inner());
-        if book.state_of(&record.id, record.version) == Some(HealthState::Refused) {
-            return None;
-        }
-        Some(refresher)
+        let (id, version) = (record.id.clone(), record.version);
+        self.blocking(move |server| {
+            let book = server.health.lock().unwrap_or_else(|e| e.into_inner());
+            (book.state_of(&id, version) != Some(HealthState::Refused)).then_some(refresher)
+        }).await
     }
 
     /// Renews login `id` (token upkeep, R39) and returns the vault as it is afterwards. One
@@ -1422,12 +1538,12 @@ impl Server {
     /// within `RENEW_RETRY` of one that worked, a renewal for a 401 (`early` false) sends nothing.
     /// With `early` (the login is due, not because a call was refused), a login that is not
     /// expired yet and was renewed within its kind's `early_gap_secs` isn't renewed again.
-    fn renew_login(&self, id: &str, seen: u64, why: &str, early: bool) -> Result<Arc<VaultDoc>, VaultError> {
+    async fn renew_login(self: &Arc<Self>, id: &str, seen: u64, why: &str, early: bool) -> Result<Arc<VaultDoc>, VaultError> {
         let lock = {
             let mut locks = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(locks.entry(id.to_string()).or_default())
         };
-        let _one_at_a_time = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = lock.lock().await;
         let doc = self.snapshot()?;
         let record = doc
             .records
@@ -1437,7 +1553,7 @@ impl Server {
         if record.version != seen {
             return Ok(Arc::clone(&doc));
         }
-        let Some(refresher) = self.renewable(record) else {
+        let Some(refresher) = self.renewable(record).await else {
             return Ok(Arc::clone(&doc));
         };
         let last = self.last_renewal.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
@@ -1466,24 +1582,31 @@ impl Server {
         event.secret_id = Some(record.id.clone());
         event.host = Some(refresher.host.to_string());
         event.detail = Some(format!("version {seen}: {why}"));
-        self.record(event.clone())?; // R28
+        self.record_async(event.clone()).await?; // R28
         let result = self
             .streamer
             .refresh(&request)
+            .await
             .and_then(|(status, body)| (refresher.parse)(&record.value, status, &body, crate::now_unix()));
         drop(request);
         let worked = result.is_ok();
         self.last_renewal.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (std::time::Instant::now(), worked));
         match result {
             Ok((value, expires_at)) => {
-                match self.with_vault(|vault| vault.renew(id, seen, Renewed { value, expires_at })) {
+                let key = id.to_owned();
+                let stored = self.blocking(move |server| {
+                    let stored = server.with_vault(|vault| vault.renew(&key, seen, Renewed { value, expires_at }));
+                    if let Ok((summary, _)) = &stored {
+                        let mut book = server.health.lock().unwrap_or_else(|e| e.into_inner());
+                        book.observe(&summary.id, summary.version, HealthState::Works, None, None, crate::now_rfc3339());
+                    }
+                    stored
+                }).await;
+                match stored {
                     Ok((summary, backup)) => {
                         if let Err(error) = backup {
                             log(&format!("renewed {} (version {}), but its backup failed: {error}", summary.name, summary.version));
                         }
-                        let mut book = self.health.lock().unwrap_or_else(|e| e.into_inner());
-                        book.observe(&summary.id, summary.version, HealthState::Works, None, None, crate::now_rfc3339());
-                        drop(book);
                         log(&format!("renewed {} (version {})", summary.name, summary.version));
                     }
                     // A new sign-in replaced it while the renewal ran: the new one stands.
@@ -1494,7 +1617,7 @@ impl Server {
                             record.name
                         ));
                         event.outcome = format!("failed: {}", error.code());
-                        self.audit(event);
+                        self.audit_async(event).await;
                         return Err(error);
                     }
                 }
@@ -1503,8 +1626,8 @@ impl Server {
             Err(VaultError::CredentialRefused) => {
                 event.outcome = "denied: credential_refused".into();
                 event.detail = Some(format!("version {seen}: the token server refused it; sign in again"));
-                self.audit(event);
-                self.observe(record, HealthState::Refused, None, None);
+                self.audit_async(event).await;
+                self.observe(record, HealthState::Refused, None, None).await;
                 Err(VaultError::CredentialRefused)
             }
             Err(error) => {
@@ -1512,46 +1635,49 @@ impl Server {
                 if let VaultError::UpstreamFailed(detail) = &error {
                     event.detail = Some(format!("version {seen}: {detail}"));
                 }
-                self.audit(event);
+                self.audit_async(event).await;
                 Err(error)
             }
         }
     }
 
     /// Records what a reply said about a credential, and writes the book when the state changed.
-    fn observe(&self, record: &Record, state: HealthState, status: Option<u16>, reason: Option<&str>) {
-        let mut book = self.health.lock().unwrap_or_else(|e| e.into_inner());
-        if book.observe(&record.id, record.version, state, status, reason, crate::now_rfc3339()) {
-            if let Ok(doc) = self.snapshot() {
-                book.prune(&doc);
+    async fn observe(self: &Arc<Self>, record: &Record, state: HealthState, status: Option<u16>, reason: Option<&'static str>) {
+        let (id, version, name) = (record.id.clone(), record.version, record.name.clone());
+        self.blocking(move |server| {
+            let mut book = server.health.lock().unwrap_or_else(|e| e.into_inner());
+            if book.observe(&id, version, state, status, reason, crate::now_rfc3339()) {
+                if let Ok(doc) = server.snapshot() {
+                    book.prune(&doc);
+                }
+                if let Err(error) = store::write_atomic(&server.paths.health_state, &book.to_json()) {
+                    log(&format!("couldn't write the health book: {}", error.code()));
+                }
+                log(&format!("credential {} is now {}", name, state.label()));
             }
-            if let Err(error) = store::write_atomic(&self.paths.health_state, &book.to_json()) {
-                log(&format!("couldn't write the health book: {}", error.code()));
-            }
-            log(&format!("credential {} is now {}", record.name, state.label()));
-        }
+        }).await;
     }
 
     /// Token upkeep (R39): renews every login the vault may renew (`renewable`) whose refresher
     /// says it is due. A refusal marks it refused, for the person to sign in again; any other
     /// failure is tried again at the next pass.
-    fn upkeep(&self) {
+    async fn upkeep(self: &Arc<Self>) {
         let Ok(doc) = self.snapshot() else { return };
         let now = crate::now_unix();
         for record in &doc.records {
-            let Some(refresher) = self.renewable(record) else { continue };
+            let Some(refresher) = self.renewable(record).await else { continue };
             if !refresher.due(record.expires_at, now) {
                 continue;
             }
-            if let Err(error) = self.renew_login(&record.id, record.version, "due (upkeep)", true) {
+            if let Err(error) = self.renew_login(&record.id, record.version, "due (upkeep)", true).await {
                 log(&format!("couldn't renew {}: {}", record.name, error.code()));
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn proxy(
-        &self,
+    async fn proxy(
+        self: &Arc<Self>,
         doc: &VaultDoc,
         secret: &SecretRef,
         (host, port): (Option<String>, Option<u16>),
@@ -1561,7 +1687,7 @@ impl Server {
         body: Option<String>,
         body_base64: Option<String>,
         peer: &Caller,
-    ) -> Result<ProxyReplyOut, VaultError> {
+    ) -> Result<proxy::ProxyReply, VaultError> {
         let logged_path: String = path.split(['?', '#']).next().unwrap_or("").chars().take(200).collect();
         let record = doc.find_ref(secret);
         let mut event = AuditEvent::named("proxy", &record.map_or_else(|| secret.label(), |r| r.name.clone()), "");
@@ -1569,23 +1695,23 @@ impl Server {
         event.method = Some(method.chars().take(16).collect());
         event.path = Some(logged_path);
         let event = with_peer(event, peer);
-        let fail = |error: VaultError, mut event: AuditEvent| {
+        let fail = async |error: VaultError, mut event: AuditEvent| {
             event.outcome = format!("denied: {}", error.code());
             if let VaultError::RuleMismatch(why) | VaultError::BadRequest(why) = &error {
                 event.detail = Some(why.clone());
             }
-            self.audit(event);
+            self.audit_async(event).await;
             error
         };
 
         let Some(record) = record else {
-            return Err(fail(secret.not_found(), event));
+            return Err(fail(secret.not_found(), event).await);
         };
         if record.kind != Kind::ApiKey {
-            return Err(fail(VaultError::WrongKind, event)); // R5
+            return Err(fail(VaultError::WrongKind, event).await); // R5
         }
         let Some(rule) = &record.rule else {
-            return Err(fail(VaultError::InvalidRule("this key has no rule".into()), event));
+            return Err(fail(VaultError::InvalidRule("this key has no rule".into()), event).await);
         };
         let mut event = event;
         event.host = Some(rule.host.clone());
@@ -1595,16 +1721,16 @@ impl Server {
             if let Some(asked) = &host {
                 event.host = Some(asked.chars().take(253).collect());
             }
-            return Err(fail(error, event));
+            return Err(fail(error, event).await);
         }
         let body = match (body, body_base64) {
             (Some(_), Some(_)) => {
-                return Err(fail(VaultError::BadRequest("send body or body_base64, not both".into()), event));
+                return Err(fail(VaultError::BadRequest("send body or body_base64, not both".into()), event).await);
             }
             (Some(text), None) => text.into_bytes(),
             (None, Some(encoded)) => match BASE64.decode(encoded) {
                 Ok(bytes) => bytes,
-                Err(_) => return Err(fail(VaultError::BadRequest("body_base64 isn't base64".into()), event)),
+                Err(_) => return Err(fail(VaultError::BadRequest("body_base64 isn't base64".into()), event).await),
             },
             (None, None) => Vec::new(),
         };
@@ -1615,34 +1741,24 @@ impl Server {
             body,
         };
         if let Err(error) = proxy::check(rule, &request) {
-            return Err(fail(error, event));
+            return Err(fail(error, event).await);
         }
         // R28: the use is on disk before the key leaves the vault. No line, no request.
         let mut attempt = event.clone();
         attempt.outcome = "sending".into();
-        self.record(attempt)?;
-        match proxy::send(&self.client, rule, &record.value, &request) {
+        self.record_async(attempt).await?;
+        match proxy::send(&self.client, &self.local, rule, &record.value, &request).await {
             Ok(response) => {
                 event.outcome = "ok".into();
                 event.status = Some(response.status);
-                self.audit(event);
-                let (body, body_base64) = match String::from_utf8(response.body) {
-                    Ok(text) => (Some(text), None),
-                    Err(error) => (None, Some(BASE64.encode(error.into_bytes()))),
-                };
-                Ok(ProxyReplyOut {
-                    ok: true,
-                    status: response.status,
-                    headers: response.headers.into_iter().map(|(k, v)| [k, v]).collect(),
-                    body,
-                    body_base64,
-                })
+                self.audit_async(event).await;
+                Ok(response)
             }
             Err(error) => {
                 if let VaultError::UpstreamFailed(why) = &error {
                     event.detail = Some(why.clone());
                 }
-                Err(fail(error, event))
+                Err(fail(error, event).await)
             }
         }
     }
