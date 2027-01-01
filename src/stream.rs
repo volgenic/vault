@@ -18,9 +18,9 @@
 //!   system's trust store, no proxy from the environment, an unencoded reply (`accept-encoding:
 //!   identity`, and a compressed reply is refused) so the scrub sees the bytes the caller would.
 
-use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
+use tokio::net::UnixStream;
+use tokio::io::AsyncWriteExt;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -209,10 +209,9 @@ pub struct Outcome {
     pub took: Duration,
 }
 
-/// The async HTTPS client and the runtime it runs on, shared by every call, so connections to
+/// The async HTTPS client, shared by every call on the daemon runtime, so connections to
 /// the upstream are kept and reused.
 pub struct Streamer {
-    runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
     /// `test-upstream` builds only: the port every call goes to on 127.0.0.1.
     test_port: Option<u16>,
@@ -220,13 +219,6 @@ pub struct Streamer {
 
 impl Streamer {
     pub fn new() -> Result<Streamer, VaultError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vault-stream")
-            .enable_all()
-            .build()
-            .map_err(|_| VaultError::UpstreamFailed("couldn't start the streaming runtime".into()))?;
-        let _entered = runtime.enter();
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none()) // R10
             .no_proxy() // R11
@@ -241,7 +233,50 @@ impl Streamer {
         let builder = builder.use_rustls_tls(); // R11: rustls with the system's root certificates
         let (builder, test_port) = test_upstream(builder);
         let client = builder.build().map_err(|_| VaultError::UpstreamFailed("couldn't set up HTTPS".into()))?;
-        Ok(Streamer { runtime, client, test_port })
+        Ok(Streamer { client, test_port })
+    }
+
+    /// One renewal request to a kind's token server (`kinds::Refresher`), never to a host a
+    /// caller named: its status and its body (at most `logins::MAX_REFRESH_REPLY`, in a wiped
+    /// buffer). 30 seconds at most.
+    pub(crate) async fn refresh(&self, call: &crate::logins::RefreshCall) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError> {
+        let port = self.test_port.map_or(String::new(), |port| format!(":{port}"));
+        let url = reqwest::Url::parse(&format!("https://{}{}{}", call.host, port, call.path))
+            .map_err(|_| VaultError::UpstreamFailed("bad token server address".into()))?;
+        let mut request = reqwest::Request::new(reqwest::Method::POST, url);
+        let headers = request.headers_mut();
+        headers.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static(call.content_type));
+        headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(reqwest::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        *request.body_mut() = Some(reqwest::Body::from(call.body.to_vec()));
+        let work = async {
+            let mut response = self
+                .client
+                .execute(request)
+                .await
+                .map_err(|error| VaultError::UpstreamFailed(crate::proxy::describe_send_error(&error)))?;
+            let status = response.status().as_u16();
+            let mut body = Zeroizing::new(Vec::with_capacity(4096));
+            while let Some(piece) = response
+                .chunk()
+                .await
+                .map_err(|_| VaultError::UpstreamFailed("the token server's reply was cut off".into()))?
+            {
+                if body.len() + piece.len() > crate::logins::MAX_REFRESH_REPLY {
+                    return Err(VaultError::UpstreamFailed("the token server's reply is too large".into()));
+                }
+                if body.len() + piece.len() > body.capacity() {
+                    let mut grown = Zeroizing::new(Vec::with_capacity((body.len() + piece.len()).max(body.capacity() * 2)));
+                    grown.extend_from_slice(&body);
+                    body = grown;
+                }
+                body.extend_from_slice(&piece);
+            }
+            Ok((status, body))
+        };
+        tokio::time::timeout(Duration::from_secs(30), work)
+            .await
+            .map_err(|_| VaultError::UpstreamFailed("the token server didn't answer in 30 seconds".into()))?
     }
 
     /// Makes the call and streams the reply to `caller`. Every byte the caller gets has passed the
@@ -251,70 +286,11 @@ impl Streamer {
     /// With `hold_auth_error`, a 401 reply isn't passed on: the call ends with `auth_error` and
     /// nothing sent to the caller, so the vault can renew the login and try once more.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run(
+    pub(crate) async fn run(
         &self,
         plan: &UpstreamPlan,
         credential: &Credential<'_>,
-        body: &[u8],
-        idle: Duration,
-        caller: &mut UnixStream,
-        envelope: &Envelope,
-        hold_auth_error: bool,
-    ) -> Outcome {
-        self.runtime.block_on(self.call(plan, credential, body, idle, caller, envelope, hold_auth_error))
-    }
-
-    /// One renewal request to a kind's token server (`kinds::Refresher`), never to a host a
-    /// caller named: its status and its body (at most `logins::MAX_REFRESH_REPLY`, in a wiped
-    /// buffer). 30 seconds at most.
-    pub(crate) fn refresh(&self, call: &crate::logins::RefreshCall) -> Result<(u16, Zeroizing<Vec<u8>>), VaultError> {
-        self.runtime.block_on(async {
-            let port = self.test_port.map_or(String::new(), |port| format!(":{port}"));
-            let url = reqwest::Url::parse(&format!("https://{}{}{}", call.host, port, call.path))
-                .map_err(|_| VaultError::UpstreamFailed("bad token server address".into()))?;
-            let mut request = reqwest::Request::new(reqwest::Method::POST, url);
-            let headers = request.headers_mut();
-            headers.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static(call.content_type));
-            headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("application/json"));
-            headers.insert(reqwest::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-            *request.body_mut() = Some(reqwest::Body::from(call.body.to_vec()));
-            let work = async {
-                let mut response = self
-                    .client
-                    .execute(request)
-                    .await
-                    .map_err(|error| VaultError::UpstreamFailed(crate::proxy::describe_send_error(&error)))?;
-                let status = response.status().as_u16();
-                let mut body = Zeroizing::new(Vec::with_capacity(4096));
-                while let Some(piece) = response
-                    .chunk()
-                    .await
-                    .map_err(|_| VaultError::UpstreamFailed("the token server's reply was cut off".into()))?
-                {
-                    if body.len() + piece.len() > crate::logins::MAX_REFRESH_REPLY {
-                        return Err(VaultError::UpstreamFailed("the token server's reply is too large".into()));
-                    }
-                    if body.len() + piece.len() > body.capacity() {
-                        let mut grown = Zeroizing::new(Vec::with_capacity((body.len() + piece.len()).max(body.capacity() * 2)));
-                        grown.extend_from_slice(&body);
-                        body = grown;
-                    }
-                    body.extend_from_slice(&piece);
-                }
-                Ok((status, body))
-            };
-            tokio::time::timeout(Duration::from_secs(30), work)
-                .await
-                .map_err(|_| VaultError::UpstreamFailed("the token server didn't answer in 30 seconds".into()))?
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn call(
-        &self,
-        plan: &UpstreamPlan,
-        credential: &Credential<'_>,
-        body: &[u8],
+        body: &bytes::Bytes,
         idle: Duration,
         caller: &mut UnixStream,
         envelope: &Envelope,
@@ -379,7 +355,7 @@ impl Streamer {
         }
         drop(forms);
         let head = StreamHead { ok: true, status, headers };
-        if write_line(caller, envelope, &head).is_err() {
+        if write_line(caller, envelope, &head).await.is_err() {
             return fail(outcome, "cancelled", VaultError::BadRequest("the caller hung up".into()));
         }
         outcome.head_sent = true;
@@ -405,7 +381,7 @@ impl Streamer {
                 break Err(("echo_blocked", VaultError::EchoBlocked));
             };
             if !clean.is_empty() {
-                if write_chunk(caller, &mut frame, &clean).is_err() {
+                if write_chunk(caller, &mut frame, &clean).await.is_err() {
                     break Err(("cancelled", VaultError::BadRequest("the caller stopped reading".into())));
                 }
                 outcome.bytes += clean.len() as u64;
@@ -419,7 +395,7 @@ impl Streamer {
         };
         if !matches!(ended, "echo_blocked" | "cancelled") {
             let tail = scrubber.finish();
-            if !tail.is_empty() && write_chunk(caller, &mut frame, &tail).is_ok() {
+            if !tail.is_empty() && write_chunk(caller, &mut frame, &tail).await.is_ok() {
                 outcome.bytes += tail.len() as u64;
             }
         }
@@ -435,7 +411,9 @@ impl Streamer {
                 error: outcome.error.as_ref().map(VaultError::code),
                 message: outcome.error.as_ref().map(VaultError::to_string),
             };
-            let _ = caller.write_all(b"0\n").and_then(|_| write_line(caller, envelope, &trailer));
+            if write_bytes(caller, b"0\n").await.is_ok() {
+                let _ = write_line(caller, envelope, &trailer).await;
+            }
         }
         // A 2xx head already says the credential was accepted, however the body ends; an error
         // reply says why from its body.
@@ -447,7 +425,7 @@ impl Streamer {
 
     /// The upstream request: the caller's checked headers, then the credential in the headers
     /// the plan names, marked sensitive so the HTTP library never prints them.
-    fn request(&self, plan: &UpstreamPlan, credential: &Credential<'_>, body: &[u8]) -> Result<reqwest::Request, VaultError> {
+    fn request(&self, plan: &UpstreamPlan, credential: &Credential<'_>, body: &bytes::Bytes) -> Result<reqwest::Request, VaultError> {
         let port = self.test_port.unwrap_or(plan.port);
         let port = if port == 443 { String::new() } else { format!(":{port}") };
         let origin = format!("https://{}{}", plan.host, port);
@@ -490,7 +468,7 @@ impl Streamer {
         let mut request = reqwest::Request::new(method, url);
         *request.headers_mut() = headers;
         if !body.is_empty() {
-            *request.body_mut() = Some(reqwest::Body::from(body.to_vec()));
+            *request.body_mut() = Some(reqwest::Body::from(body.clone()));
         }
         Ok(request)
     }
@@ -510,21 +488,37 @@ fn credential_header(prefix: &str, key: &SecretValue, suffix: &str) -> Result<He
     Ok(header)
 }
 
+/// Apply the former socket write timeout to each wait for progress, not to
+/// the lifetime of a stream. Never queue a second frame behind a slow reader.
+pub(crate) async fn write_bytes(caller: &mut UnixStream, mut data: &[u8]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    while !data.is_empty() {
+        let n = tokio::time::timeout(Duration::from_secs(30), caller.write(data))
+            .await
+            .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))??;
+        if n == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
 /// One JSON line to the caller, framed with the protocol version and request id.
-fn write_line<T: serde::Serialize>(caller: &mut UnixStream, envelope: &Envelope, value: &T) -> std::io::Result<()> {
+async fn write_line<T: serde::Serialize>(caller: &mut UnixStream, envelope: &Envelope, value: &T) -> std::io::Result<()> {
     let framed = Framed { body: value, protocol: protocol::PROTOCOL_VERSION, request_id: envelope.request_id.as_ref() };
     let mut line = serde_json::to_vec(&framed).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    caller.write_all(&line)
+    write_bytes(caller, &line).await
 }
 
 /// One chunk to the caller: its length in decimal, a newline, the bytes.
-fn write_chunk(caller: &mut UnixStream, frame: &mut Vec<u8>, data: &[u8]) -> std::io::Result<()> {
+async fn write_chunk(caller: &mut UnixStream, frame: &mut Vec<u8>, data: &[u8]) -> std::io::Result<()> {
     frame.clear();
     frame.extend_from_slice(data.len().to_string().as_bytes());
     frame.push(b'\n');
     frame.extend_from_slice(data);
-    caller.write_all(frame)
+    write_bytes(caller, frame).await
 }
 
 /// Resolves when the caller has closed its socket. A half-close (the caller shutting down only
