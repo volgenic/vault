@@ -409,6 +409,16 @@ impl Server {
         tokio::task::spawn_blocking(move || work(&server)).await.expect("vault worker stopped")
     }
 
+    /// Avoid a round trip through the blocking pool for short, in-memory
+    /// parsing and validation. Never use this for locks or I/O.
+    async fn compute<T: Send + 'static>(size: usize, work: impl FnOnce() -> T + Send + 'static) -> T {
+        if size <= 16 * 1024 {
+            work()
+        } else {
+            tokio::task::spawn_blocking(work).await.expect("vault worker stopped")
+        }
+    }
+
     async fn audit_async(self: &Arc<Self>, event: AuditEvent) {
         self.blocking(move |server| server.audit(event)).await
     }
@@ -578,7 +588,8 @@ impl Server {
                 return;
             }
         };
-        let (envelope, request) = self.blocking(move |_| {
+        let line_len = line.len();
+        let (envelope, request) = Self::compute(line_len, move || {
             let (envelope, accepted) = protocol::parse_envelope(line.as_slice());
             let request = accepted.and_then(|()| {
                 // Never quote serde's error, which can include a secret (R2).
@@ -625,7 +636,7 @@ impl Server {
             Request::Stream { secret, host, method, path, headers, body_len: _, idle_timeout_secs } => {
                 let idle = idle_timeout_secs.unwrap_or(stream::DEFAULT_IDLE_SECS).clamp(1, stream::MAX_IDLE_SECS);
                 let call = StreamCall { secret, host, method, path, headers, body: payload.unwrap_or_default().into(), idle };
-                match self.stream(&mut stream, &peer, call).await {
+                match self.stream(&mut stream, &peer, call, line_len).await {
                     Ok(()) => return,
                     Err(error) => error_reply(&peer, &error),
                 }
@@ -1326,7 +1337,13 @@ impl Server {
     /// call, and the line after it with what happened. For a login the vault renews (claimed,
     /// and not refused): renewed first when it is due, and when the upstream answers 401, the
     /// 401 is held back, the login renewed and the call made once more with the new token.
-    async fn stream(self: &Arc<Self>, out: &mut UnixStream, peer: &Caller, call: StreamCall) -> Result<(), VaultError> {
+    async fn stream(
+        self: &Arc<Self>,
+        out: &mut UnixStream,
+        peer: &Caller,
+        call: StreamCall,
+        line_len: usize,
+    ) -> Result<(), VaultError> {
         let mut doc = match self.snapshot() {
             Ok(doc) => doc,
             Err(error) => {
@@ -1354,9 +1371,14 @@ impl Server {
             return refuse(call.secret.not_found(), event).await;
         };
         let id = record.id.clone();
-        // Rule checks may inspect a large body. Keep them off the I/O workers.
+        // Only API key rules with a query parameter or query limits scan
+        // the body. The plan checks are identical on either pool.
+        let scans_body = record.rule.as_ref().is_some_and(|rule| {
+            rule.query_param.is_some() || !rule.query_values.is_empty()
+        });
+        let work_size = line_len + if scans_body { call.body.len() } else { 0 };
         let source = Arc::clone(&doc);
-        let (plan, call) = self.blocking(move |_| {
+        let (plan, call) = Self::compute(work_size, move || {
             let plan = source.find_ref(&call.secret).ok_or_else(|| call.secret.not_found()).and_then(|record| {
                 stream::plan(record, call.host.as_deref(), &call.method, &call.path, &call.headers, &call.body)
             });
